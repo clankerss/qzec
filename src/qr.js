@@ -20,19 +20,24 @@ export function drawQR(canvas, text, { size = 320, quiet = 3, dark = '#0b0b0f', 
   for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) if (q.isDark(y, x)) ctx.fillRect((x + quiet) * cell, (y + quiet) * cell, cell, cell);
 }
 
+// frames: an array (looped) or a fountain encoder { n, frame(seq) } (endless, never repeats).
 export class AnimatedQR {
   constructor(canvas, frames, { fps = 6, size = 320, onFrame } = {}) {
     Object.assign(this, { canvas, frames, fps, size, onFrame, i: 0, timer: null });
   }
+  get count() {
+    return Array.isArray(this.frames) ? this.frames.length : this.frames.n;
+  }
   start() {
     this.stop();
     const tick = () => {
-      drawQR(this.canvas, this.frames[this.i], { size: this.size });
-      this.onFrame?.(this.i, this.frames.length);
-      this.i = (this.i + 1) % this.frames.length;
+      const arr = Array.isArray(this.frames);
+      drawQR(this.canvas, arr ? this.frames[this.i % this.count] : this.frames.frame(this.i), { size: this.size });
+      this.onFrame?.(this.i % this.count, this.count, this.i);
+      this.i++;
     };
     tick();
-    if (this.frames.length > 1) this.timer = setInterval(tick, 1000 / this.fps);
+    if (this.count > 1) this.timer = setInterval(tick, 1000 / this.fps);
   }
   setFps(fps) {
     this.fps = fps;

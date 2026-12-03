@@ -39,7 +39,7 @@ The camera needs HTTPS (or `localhost`). Every scan screen also has a *Paste the
 | Ecash notes | Cashu-style blind signatures (BDHKE on secp256k1) with DLEQ proofs, so anyone can check a note offline. Passes the Cashu NUT-00 test vectors. |
 | Destination lock | Each note is locked to a `qz1…` address. To pay, the owner signs a transfer of the notes to the receiver's address. Relays and onlookers can't redirect it. |
 | Quantum-safe transfers | Every transfer carries **two** signatures: Schnorr (classic) and **ML-DSA-44** (NIST FIPS 204, post-quantum). Both must verify. A `qz1` address is a hash of both public keys. |
-| Offline transport | Payment → JSON → deflate → base64url → split into ~20 animated QR frames (about 8 KB for a typical payment). |
+| Offline transport | **QR:** payment → JSON → deflate → fountain-coded animated QR (about 8 KB, ~21 parts). The receiver can catch any ~21 frames in any order. **NFC (Android app):** tap phones; the payer's phone acts as an NFC card (Host Card Emulation) and the receiver reads it in about a second. |
 | Double-spend | Can't be prevented offline. At settlement the mint finds two transfers of the same note signed by the same owner, rejects the second, and keeps both signatures as proof of who cheated. |
 | Offline app | PWA with a service worker: open once, then it works in airplane mode. |
 
@@ -86,6 +86,8 @@ Deploy `dist/` to any static host with HTTPS (Vercel, Netlify, GitHub Pages, Clo
 | `src/app.js`, `src/ui.js` | the app |
 | `src/demo.js` | the 3-phone simulator |
 | `src/remote.js` | talking to an online mint |
+| `src/fountain.js` | fountain-coded QR frames (Gaussian elimination decoder) |
+| `src/nfc.js`, `android-extras/` | NFC tap-to-pay: JS bridge, Android plugin (reader mode + HCE card service), manifest patch |
 | `server/` | the mint server (`index.js`), durable store, Zcash wallet backend (`zec.js`) |
 
 Libraries: `@noble/curves`, `@noble/hashes`, `@noble/post-quantum`, `qrcode-generator`, `jsqr`.

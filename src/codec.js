@@ -1,5 +1,7 @@
 // Payload <-> text, and text <-> animated QR frames.
 import { b64, unb64, bytesToHex, randomBytes } from './crypto.js';
+import { FountainDecoder, parseFountainFrame } from './fountain.js';
+export { FountainEncoder } from './fountain.js';
 
 const PREFIX = 'qzec:';
 
@@ -50,10 +52,18 @@ export class FrameCollector {
     this.id = null;
     this.n = 0;
     this.parts = new Map();
+    this.fd = null;
   }
   // returns { done, text, have, total }
   push(str) {
     if (str.startsWith(PREFIX)) return { done: true, text: str, have: 1, total: 1 };
+    if (str.startsWith('ZF|')) {
+      const f = parseFountainFrame(str);
+      if (!f) return { done: false, have: 0, total: 0, ignored: true };
+      if (!this.fd || this.fd.id !== f.id) this.fd = new FountainDecoder(f.id, f.n, f.len);
+      this.fd.add(f.seq, f.data);
+      return this.fd.done ? { done: true, text: this.fd.text(), have: f.n, total: f.n } : { done: false, have: this.fd.have, total: f.n };
+    }
     const m = /^ZQ\|([0-9a-f]{6})\|(\d+)\|(\d+)\|([\s\S]*)$/.exec(str);
     if (!m) return { done: false, have: this.parts.size, total: this.n, ignored: true };
     const [, id, i, n] = m;

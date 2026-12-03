@@ -87,7 +87,8 @@ export function renderAbout(box, go) {
   const status = [
     ['Ecash notes with offline proofs (Cashu-style BDHKE + DLEQ)', 'Working'],
     ['Hybrid Schnorr + ML-DSA-44 transfer signatures', 'Working'],
-    ['Animated QR send and camera scan', 'Working'],
+    ['Animated QR send and camera scan (any frames, any order)', 'Working'],
+    ['Tap phones to pay over NFC (Android app)', 'New'],
     ['Double-spend caught at settlement, cheater named', 'Working'],
     ['Works offline after the first visit', 'Working'],
     ['Real ZEC deposits and withdrawals through an online mint', 'Testnet'],
@@ -97,7 +98,7 @@ export function renderAbout(box, go) {
   ];
   const real = h('section', { class: 'ab-sec' },
     h('h2', {}, 'What is real, what is not (yet)'),
-    h('div', { class: 'ab-table' }, status.map(([what, st]) => h('div', { class: 'ab-tr' }, h('span', {}, what), h('span', { class: 'ab-st ' + (st === 'Working' ? 'w' : st === 'Testnet' ? 's' : 'n') }, st)))),
+    h('div', { class: 'ab-table' }, status.map(([what, st]) => h('div', { class: 'ab-tr' }, h('span', {}, what), h('span', { class: 'ab-st ' + (st === 'Working' ? 'w' : st === 'Testnet' || st === 'New' ? 's' : 'n') }, st)))),
     h('div', { class: 'banner', style: { marginTop: '12px' } }, 'Mints run on Zcash testnet for now (TAZ test coins, no value). Please do not send mainnet ZEC to a qzec mint yet.'));
 
   const faqs = h('section', { class: 'ab-sec' },
@@ -105,7 +106,7 @@ export function renderAbout(box, go) {
     faq('Can someone spend the same notes twice?', 'Offline, nobody can stop it, exactly like a bad cheque. Both receivers see a valid payment. But when they settle, the mint accepts the first claim, rejects the second, and keeps both transfers signed by the cheater as proof. Keep offline amounts small, like cash in a pocket.'),
     faq('Who holds the money?', 'The mint does. Anyone can run a mint from the qzec source code, and each mint shows how much it holds on-chain next to how much ecash it has issued. That is the trade-off of ecash: you trust your mint to honour its notes, and in return payments are instant and work offline.'),
     faq('Can the mint see who pays whom?', 'Partly. Notes are signed blindly, so the mint cannot link a deposit to the notes that come back. But when notes are settled, the mint sees the qz1 addresses they passed through, because that is how it catches double-spends. Addresses are not tied to names, and you can make a fresh wallet any time.'),
-    faq('Why QR codes and not Bluetooth?', 'Browsers cannot run a Bluetooth mesh, and QR works on every phone, iPhone included, with no pairing. A native app with Bluetooth is on the list.'),
+    faq('QR, NFC or Bluetooth?', 'QR works on every phone, iPhone included, with no pairing, and the receiver can start at any frame. In the Android app you can also just tap two phones together: the payment moves over NFC in about a second. iPhones cannot act as an NFC card for other apps, so iPhone users pay by QR. Bluetooth is on the list.'),
     faq('Is any part of it still not quantum-safe?', 'Yes. The mint\'s blind signatures on the notes use secp256k1. There is no standardized post-quantum blind signature yet. Transfers between people are the part that is protected today.'),
     faq('Is it open source?', h('span', {}, 'Yes. Code, tests and build scripts are on ', h('a', { href: REPO, target: '_blank', rel: 'noopener' }, 'GitHub'), '.')));
 

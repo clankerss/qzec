@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { hashToCurve, blind, bytesToHex, hexToBytes, utf8ToBytes, ptHex } from '../src/crypto.js';
 import { Mint, Wallet, toUnits, fmt, ladder, reachOf, noteY } from '../src/core.js';
-import { encodePayload, decodePayload, toFrames, FrameCollector } from '../src/codec.js';
+import { encodePayload, decodePayload, toFrames, FrameCollector, FountainEncoder } from '../src/codec.js';
 import qrcode from 'qrcode-generator';
 import jsQR from 'jsqr';
 
@@ -133,6 +133,49 @@ await t('animated QR frames decode with jsQR from real QR images', async () => {
   }
   assert.ok(res.done); assert.equal(res.text, text);
   const q = qrcode(0, 'L'); q.addData(frames[0], 'Byte'); q.make(); console.log('      QR version per frame:', (q.getModuleCount() - 17) / 4);
+});
+
+
+await t('fountain QR: rebuilds from any frames, in any order, with heavy loss', async () => {
+  const text = await encodePayload(payBob);
+  let worst = 0, total = 0;
+  for (let trial = 0; trial < 200; trial++) {
+    const enc = new FountainEncoder(text);
+    const col = new FrameCollector();
+    let seq = trial % 7, got = 0, res;
+    // receiver misses ~40% of frames and starts mid-loop
+    for (;;) {
+      const f = enc.frame(seq++);
+      if (Math.random() < 0.4) continue;
+      got++; res = col.push(f);
+      if (res.done) break;
+      if (got > enc.n * 4) throw new Error('did not converge');
+    }
+    assert.equal(res.text, text);
+    worst = Math.max(worst, got); total += got;
+  }
+  const n = new FountainEncoder(text).n;
+  console.log(`      ${n} blocks: average ${(total / 200).toFixed(1)} frames needed, worst ${worst}`);
+});
+await t('fountain QR frames decode from real QR images', async () => {
+  const text = await encodePayload(payBob);
+  const enc = new FountainEncoder(text);
+  const col = new FrameCollector(); let res;
+  for (let seq = 0; !res?.done; seq += 2) { // only every other frame
+    const q = qrcode(0, 'L'); q.addData(enc.frame(seq), 'Byte'); q.make();
+    const n = q.getModuleCount(), scale = 4, quiet = 4, size = (n + quiet * 2) * scale;
+    const px = new Uint8ClampedArray(size * size * 4).fill(255);
+    for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) if (q.isDark(y, x))
+      for (let dy = 0; dy < scale; dy++) for (let dx = 0; dx < scale; dx++) { const i = (((y + quiet) * scale + dy) * size + (x + quiet) * scale + dx) * 4; px[i] = px[i + 1] = px[i + 2] = 0; }
+    const d = jsQR(px, size, size); assert.ok(d); res = col.push(d.data);
+    if (seq > 400) throw new Error('no convergence');
+  }
+  assert.equal(res.text, text);
+  const q = qrcode(0, 'L'); q.addData(enc.frame(0), 'Byte'); q.make(); console.log('      QR version per fountain frame:', (q.getModuleCount() - 17) / 4);
+});
+await t('fountain also carries a plain address', async () => {
+  const enc = new FountainEncoder(bob.address); const col = new FrameCollector();
+  assert.equal(col.push(enc.frame(0)).text, bob.address);
 });
 
 console.log(`\n${pass} passed`);

@@ -2,11 +2,12 @@ import { Mint, Wallet, toUnits, fmt, short } from './core.js';
 import { isAddress } from './crypto.js';
 import { isZcashAddress } from './core.js';
 import { normalizeMintUrl, api, fetchMintInfo } from './remote.js';
-import { encodePayload, decodePayload, toFrames, FrameCollector } from './codec.js';
+import { encodePayload, decodePayload, FrameCollector, FountainEncoder } from './codec.js';
 import { drawQR, AnimatedQR, Scanner } from './qr.js';
 import { h, icon, LOGO, toast, sheet, copyText } from './ui.js';
 import { renderDemo } from './demo.js';
 import { renderAbout } from './about.js';
+import { nfcStatus, nfcOffer, nfcRead } from './nfc.js';
 
 // ---------- storage ----------
 const store = {
@@ -44,6 +45,11 @@ const remote = () => wallet.s.mintUrl || null;
 const net = () => wallet.mint?.network || null; // 'test' | 'main' | null (demo mint)
 const UNIT = () => (net() === 'test' ? 'TAZ' : 'ZEC');
 const realChain = () => !!remote() && wallet.mint?.backend !== 'simulated';
+let NFC = { ok: false };
+nfcStatus().then((st) => {
+  NFC = st;
+  if (st.ok) render();
+});
 
 // ---------- shell ----------
 const root = document.getElementById('app');
@@ -70,7 +76,7 @@ function render() {
   viewCleanup.forEach((f) => f());
   viewCleanup = [];
   root.className = 'app' + (view === 'demo' || view === 'about' ? ' wide' : '');
-  root.replaceChildren(header(), ...(VIEWS[view]() || []));
+  root.replaceChildren(header(), ...(VIEWS[view]() || []).filter(Boolean));
   tabsEl.replaceChildren(...TABS.map(([id, label, ic]) => h('button', { class: view === id ? 'on' : '', onclick: () => go(id) }, icon(ic), label)));
   window.scrollTo(0, 0);
 }
@@ -92,18 +98,18 @@ addEventListener('offline', render);
 
 // ---------- shared components ----------
 // Animated QR of a payload inside a sheet body.
-async function showCode(container, obj, { fps = 6 } = {}) {
+async function showCode(container, obj, { fps = 6, onText } = {}) {
   const text = await encodePayload(obj);
-  const frames = toFrames(text);
+  onText?.(text);
+  const frames = new FountainEncoder(text);
   const canvas = h('canvas');
-  const dots = h('div', { class: 'dots' }, frames.map(() => h('i')));
   const counter = h('div', { class: 'tiny', style: { textAlign: 'center' } });
+  const kb = (text.length / 1024).toFixed(1);
   const anim = new AnimatedQR(canvas, frames, {
     fps,
     size: Math.min(340, window.innerWidth - 70),
-    onFrame: (i, n) => {
-      [...dots.children].forEach((d, k) => d.classList.toggle('on', k === i));
-      counter.textContent = n > 1 ? `Frame ${i + 1} of ${n} · ${(text.length / 1024).toFixed(1)} KB` : `${(text.length / 1024).toFixed(1)} KB`;
+    onFrame: (i, n, seq) => {
+      counter.textContent = n > 1 ? `${kb} KB in ${n} parts · the receiver can catch any ${n} or so frames, in any order` : `${kb} KB`;
     },
   });
   const seg = h('div', { class: 'seg' }, [['Slow', 3], ['Normal', 6], ['Fast', 10]].map(([l, f]) => {
@@ -115,10 +121,9 @@ async function showCode(container, obj, { fps = 6 } = {}) {
   }));
   container.append(
     h('div', { class: 'qrbox' }, canvas),
-    frames.length > 1 ? dots : null,
     counter,
     h('div', { class: 'row', style: { justifyContent: 'center', margin: '10px 0' } },
-      frames.length > 1 ? seg : null,
+      frames.n > 1 ? seg : null,
       h('button', { class: 'btn', onclick: () => copyText(text) }, icon('copy'), 'Copy code'),
       navigator.share ? h('button', { class: 'btn', onclick: () => navigator.share({ text }).catch(() => {}) }, icon('share')) : null),
   );
@@ -145,7 +150,7 @@ function scanInto(container, { hint, onText, onCleanup }) {
     const r = col.push(str);
     if (r.ignored) return;
     bar.style.width = Math.round((100 * r.have) / Math.max(1, r.total)) + '%';
-    status.textContent = r.done ? 'Got it' : `Scanning… ${r.have} of ${r.total} frames`;
+    status.textContent = r.done ? 'Got it' : `Scanning… ${r.have} of ${r.total} parts`;
     if (r.done) finish(r.text);
   });
   onCleanup(() => scanner.stop());
@@ -371,8 +376,17 @@ const VIEWS = {
           ctx.body.append(h('div', { class: 'banner pq' }, icon('atom'), ' Signed with Schnorr + ML-DSA-44. The receiver can verify it with no internet.'));
           const shown = await showCode(ctx.body, payload);
           ctx.onCleanup(shown.stop);
+          if (NFC.ok) {
+            const tip = h('div', { class: 'banner', style: { textAlign: 'center' } }, h('b', {}, 'Android with NFC: '), 'the receiver taps "Receive by NFC" and holds their phone against yours.');
+            ctx.body.append(tip);
+            const stopOffer = await nfcOffer(shown.text, { onServed: () => {
+              tip.replaceChildren(h('b', {}, 'Sent by NFC. '), 'The other phone received the payment.');
+              toast('Sent by NFC');
+            } });
+            ctx.onCleanup(stopOffer);
+          }
           ctx.body.append(
-            h('p', { class: 'small muted', style: { textAlign: 'center' } }, `${fmt(a)} ZEC to ${short(payload.to)} · keep the screen on until their scan completes`),
+            h('p', { class: 'small muted', style: { textAlign: 'center' } }, `${fmt(a)} ${UNIT()} to ${short(payload.to)} · keep the screen on until they have it`),
             h('div', { class: 'row' },
               h('button', { class: 'btn primary', style: { flex: 1 }, onclick: ctx.close }, 'Done'),
               h('button', { class: 'btn danger', onclick: () => {
@@ -390,13 +404,21 @@ const VIEWS = {
     return [
       h('div', { class: 'card' },
         h('h3', {}, 'Pay offline'),
-        h('p', {}, 'Ask the receiver to open Receive and show their address code.'),
+        h('p', {}, NFC.ok ? 'Ask the receiver to open Receive. Then scan their address code, or tap phones (NFC).' : 'Ask the receiver to open Receive and show their address code.'),
         h('label', { class: 'f' }, 'To'),
         h('div', { class: 'inwrap' }, to, h('button', { class: 'btn', onclick: () => sheet('Scan address', (ctx) => scanInto(ctx.body, { hint: 'Scan the address code on the receiver\'s Receive screen.', onCleanup: ctx.onCleanup, onText: (t) => {
           if (isAddress(t)) to.value = t;
           else toast('That is not a qz1 address', true);
           ctx.close();
         } })) }, icon('scan'), 'Scan')),
+        NFC.ok ? h('button', { class: 'btn block', style: { marginTop: '8px' }, onclick: () => nfcSheet('Get address by NFC', 'The receiver keeps qzec open on Receive. Hold the phones back to back.', (t, ctx) => {
+          if (isAddress(t.trim())) {
+            to.value = t.trim();
+            toast('Address received');
+            amt.focus();
+          } else toast('That was not an address. Ask them to open Receive.', true);
+          ctx.close();
+        }, { rerender: false }) }, icon('nfc'), 'Get address by NFC') : null,
         h('label', { class: 'f' }, `Amount (${UNIT()})`),
         amt,
         h('div', { class: 'hint' }, `Balance ${fmt(b.total)} ${UNIT()} · pay offline up to ${fmt(b.reach)} (no change offline, like cash)`),
@@ -412,15 +434,27 @@ const VIEWS = {
   receive() {
     const canvas = h('canvas');
     setTimeout(() => drawQR(canvas, wallet.address, { size: 260 }), 0);
+    if (NFC.ok) {
+      // While this screen is open, a payer's phone can read our address by tapping.
+      let stop = null;
+      let gone = false;
+      nfcOffer(wallet.address).then((f) => (gone ? f() : (stop = f)));
+      viewCleanup.push(() => {
+        gone = true;
+        stop?.();
+      });
+    }
     return [
       h('div', { class: 'card', style: { textAlign: 'center' } },
         h('h3', {}, 'Your address'),
-        h('p', {}, 'The payer scans this, then shows you their payment code.'),
+        h('p', {}, NFC.ok ? 'The payer scans this or taps their phone on yours, then sends you the payment.' : 'The payer scans this, then shows you their payment code.'),
         h('div', { class: 'qrbox' }, canvas),
         h('div', { class: 'mono', style: { margin: '4px 0 10px' } }, wallet.address),
-        h('div', { class: 'row', style: { justifyContent: 'center' } },
+        h('div', { class: 'row wrap', style: { justifyContent: 'center' } },
           h('button', { class: 'btn', onclick: () => copyText(wallet.address) }, icon('copy'), 'Copy'),
-          h('button', { class: 'btn primary', onclick: receiveFlow, disabled: !wallet.mint }, icon('scan'), 'Scan payment'))),
+          h('button', { class: 'btn primary', onclick: receiveFlow, disabled: !wallet.mint }, icon('scan'), 'Scan payment'),
+          NFC.ok ? h('button', { class: 'btn primary', onclick: () => nfcSheet('Receive by NFC', 'Hold your phone against the payer\'s phone while it shows the payment.', (t, ctx) => showReceived(ctx, t)), disabled: !wallet.mint }, icon('nfc'), 'Receive by NFC') : null),
+        NFC.ok && !NFC.enabled ? h('p', { class: 'hint' }, 'NFC is off. Turn it on in your phone settings to tap to pay.') : null),
       !wallet.mint ? h('div', { class: 'banner' }, 'Connect a mint in Wallet first, so payments can be checked against its keys.') : null,
       h('div', { class: 'card' },
         h('h3', {}, 'What gets checked, offline'),
@@ -784,26 +818,63 @@ function restoreWallet(j) {
   render();
 }
 
+async function showReceived(ctx, t) {
+  ctx.body.replaceChildren();
+  const pay = await decodeOrToast(t);
+  if (!pay) return ctx.close();
+  const r = wallet.receive(pay);
+  save();
+  ctx.setTitle(r.ok ? 'Payment received' : 'Payment rejected');
+  ctx.body.append(r.ok
+    ? resultView({ ok: true, title: 'Verified offline', amount: r.amount, sub: `from ${short(r.from)}${r.hops > 1 ? ` · passed through ${r.hops - 1} other wallet${r.hops > 2 ? 's' : ''}` : ''}`,
+      checks: [['ok', `Mint signature on all ${r.notes} notes (DLEQ proof)`], ['ok', 'Classic signature (Schnorr)'], ['pq', 'Post-quantum signature (ML-DSA-44)'], ['ok', 'Sent to your address, nobody else can use it'], ['w', 'Not final yet: settle at the mint to make it yours for good']],
+      actions: [h('button', { class: 'btn primary', style: { flex: 1 }, onclick: () => { ctx.close(); go('wallet'); } }, 'Done')] })
+    : resultView({ ok: false, title: 'Not accepted', sub: r.reason, actions: [h('button', { class: 'btn', style: { flex: 1 }, onclick: ctx.close }, 'Close')] }));
+  render();
+}
 function receiveFlow() {
   sheet('Scan payment', (ctx) => scanInto(ctx.body, {
-    hint: 'Hold steady until every frame is captured. Airplane mode is fine.',
+    hint: 'Hold steady. You can start at any frame, it finishes as soon as it has enough.',
     onCleanup: ctx.onCleanup,
-    onText: async (t) => {
-      ctx.body.replaceChildren();
-      const pay = await decodeOrToast(t);
-      if (!pay) return ctx.close();
-      const r = wallet.receive(pay);
-      save();
-      ctx.setTitle(r.ok ? 'Payment received' : 'Payment rejected');
-      ctx.body.append(r.ok
-        ? resultView({ ok: true, title: 'Verified offline', amount: r.amount, sub: `from ${short(r.from)}${r.hops > 1 ? ` · passed through ${r.hops - 1} other wallet${r.hops > 2 ? 's' : ''}` : ''}`,
-          checks: [['ok', `Mint signature on all ${r.notes} notes (DLEQ proof)`], ['ok', 'Classic signature (Schnorr)'], ['pq', 'Post-quantum signature (ML-DSA-44)'], ['ok', 'Sent to your address, nobody else can use it'], ['w', 'Not final yet: settle at the mint to make it yours for good']],
-          actions: [h('button', { class: 'btn primary', style: { flex: 1 }, onclick: () => { ctx.close(); go('wallet'); } }, 'Done')] })
-        : resultView({ ok: false, title: 'Not accepted', sub: r.reason, actions: [h('button', { class: 'btn', style: { flex: 1 }, onclick: ctx.close }, 'Close')] }));
-      render();
-    },
+    onText: (t) => showReceived(ctx, t),
   }));
 }
+
+// "Hold the phones together" sheet: reads from the other phone over NFC.
+function nfcSheet(title, hint, onText, { rerender = true } = {}) {
+  sheet(title, async (ctx) => {
+    const bar = h('i');
+    const status = h('div', { class: 'hint', style: { textAlign: 'center' } }, 'Ready');
+    ctx.body.append(
+      h('div', { class: 'nfc-pic' }, h('div', { class: 'nfc-ph' }), h('div', { class: 'nfc-waves' }, h('i'), h('i'), h('i')), h('div', { class: 'nfc-ph' })),
+      h('p', { class: 'muted small', style: { textAlign: 'center' } }, hint),
+      h('div', { class: 'prog' }, bar), status);
+    let done = false;
+    try {
+      const stop = await nfcRead({
+        onText: (t) => {
+          if (done) return;
+          done = true;
+          stop();
+          onText(t, ctx);
+        },
+        onProgress: (have, total) => {
+          bar.style.width = Math.round((100 * have) / total) + '%';
+          status.textContent = `Receiving… ${Math.round((100 * have) / total)}%`;
+        },
+        onError: (m) => {
+          bar.style.width = '0%';
+          status.textContent = m;
+        },
+      });
+      ctx.onCleanup(stop);
+      status.textContent = 'Hold the backs of the two phones together';
+    } catch (e) {
+      status.textContent = e.message || 'NFC is not available';
+    }
+  }, rerender ? render : undefined);
+}
+
 function mintScanFlow() {
   sheet('Scan a wallet request', (ctx) => scanInto(ctx.body, {
     hint: 'On the wallet: Add ZEC, Settle or Withdraw shows a request code.',
