@@ -4,8 +4,10 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "node test/run.mjs",
-    "build": "node build.mjs"
+    "test": "node test/run.mjs && node test/server.mjs",
+    "build": "node build.mjs",
+    "start": "node server/index.js",
+    "dev:mint": "ZEC_BACKEND=sim DATA_DIR=./data-dev node server/index.js"
   },
   "keywords": [],
   "author": "",
@@ -18,5 +20,8 @@
     "jsqr": "^1.4.0",
     "qrcode-generator": "^2.0.4"
   },
-  "type": "module"
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  }
 }

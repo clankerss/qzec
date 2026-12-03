@@ -107,7 +107,7 @@ await t('owner pays offline then claims herself: caught when receiver claims', (
 
 await t('withdraw (simulated) reduces reserve', () => {
   const before = mint.s.reserve; const tot = citra.balance().total;
-  const r = citra.finishClaim(mint.claim(citra.claimRequest({ withdraw: { amount: 1000, to: 'u1' + 'a'.repeat(40) } })));
+  const r = citra.finishClaim(mint.claim(citra.claimRequest({ withdraw: { amount: 1000, to: 'u1' + 'q'.repeat(70) } })));
   assert.ok(r.ok, r.reason); assert.equal(mint.s.reserve, before - 1000); assert.equal(citra.balance().total, tot - 1000);
 });
 

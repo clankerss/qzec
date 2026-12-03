@@ -1,9 +1,12 @@
 import { Mint, Wallet, toUnits, fmt, short } from './core.js';
 import { isAddress } from './crypto.js';
+import { isZcashAddress } from './core.js';
+import { normalizeMintUrl, api, fetchMintInfo } from './remote.js';
 import { encodePayload, decodePayload, toFrames, FrameCollector } from './codec.js';
 import { drawQR, AnimatedQR, Scanner } from './qr.js';
 import { h, icon, LOGO, toast, sheet, copyText } from './ui.js';
 import { renderDemo } from './demo.js';
+import { renderAbout } from './about.js';
 
 // ---------- storage ----------
 const store = {
@@ -36,7 +39,11 @@ const save = () => {
   if (mint) store.set('qz.mint', mint.toJSON());
 };
 save();
-const localMintServesWallet = () => mint && wallet.mint && wallet.mint.id === mint.id;
+const localMintServesWallet = () => !wallet.s.mintUrl && mint && wallet.mint && wallet.mint.id === mint.id;
+const remote = () => wallet.s.mintUrl || null;
+const net = () => wallet.mint?.network || null; // 'test' | 'main' | null (demo mint)
+const UNIT = () => (net() === 'test' ? 'TAZ' : 'ZEC');
+const realChain = () => !!remote() && wallet.mint?.backend !== 'simulated';
 
 // ---------- shell ----------
 const root = document.getElementById('app');
@@ -48,8 +55,10 @@ const TABS = [
   ['mint', 'Mint', 'mint'],
   ['demo', 'Demo', 'play'],
 ];
-let view = location.hash.slice(1) || 'wallet';
-if (!TABS.some((t) => t[0] === view)) view = 'wallet';
+const firstVisit = !store.get('qz.seen');
+store.set('qz.seen', 1);
+let view = location.hash.slice(1) || (firstVisit ? 'about' : 'wallet');
+if (view !== 'about' && !TABS.some((t) => t[0] === view)) view = 'wallet';
 let viewCleanup = [];
 
 function go(v) {
@@ -60,15 +69,24 @@ function go(v) {
 function render() {
   viewCleanup.forEach((f) => f());
   viewCleanup = [];
-  root.className = 'app' + (view === 'demo' ? ' wide' : '');
+  root.className = 'app' + (view === 'demo' || view === 'about' ? ' wide' : '');
   root.replaceChildren(header(), ...(VIEWS[view]() || []));
   tabsEl.replaceChildren(...TABS.map(([id, label, ic]) => h('button', { class: view === id ? 'on' : '', onclick: () => go(id) }, icon(ic), label)));
   window.scrollTo(0, 0);
 }
 function header() {
-  const net = navigator.onLine ? h('span', { class: 'chip' }, h('i', { class: 'dot' }), 'Online') : h('span', { class: 'chip ok' }, icon('plane'), 'Offline, still works');
-  return h('header', { class: 'top' }, h('div', { class: 'logo', html: LOGO + '<span>qzec</span>' }), h('div', { class: 'sp' }), net);
+  const netChip = navigator.onLine ? h('span', { class: 'chip' }, h('i', { class: 'dot' }), 'Online') : h('span', { class: 'chip ok' }, icon('plane'), 'Offline, still works');
+  return h('header', { class: 'top' },
+    h('a', { class: 'logo', href: '#about', onclick: (e) => { e.preventDefault(); go('about'); }, html: LOGO + '<span>qzec</span>' }),
+    h('div', { class: 'sp' }),
+    net() === 'test' && view !== 'about' && view !== 'demo' ? h('span', { class: 'chip gold' }, 'Testnet') : null,
+    view !== 'about' ? h('button', { class: 'chip', style: { cursor: 'pointer' }, onclick: () => go('about') }, 'About') : null,
+    netChip);
 }
+addEventListener('hashchange', () => {
+  const v = location.hash.slice(1);
+  if (v && v !== view && (v === 'about' || TABS.some((t) => t[0] === v))) go(v);
+});
 addEventListener('online', render);
 addEventListener('offline', render);
 
@@ -161,7 +179,7 @@ function resultView({ ok, title, amount, sub, checks = [], actions = [] }) {
   return h('div', {},
     h('div', { class: 'result' },
       h('div', { class: 'ring ' + (ok ? 'ok' : 'x') }, icon(ok ? 'check' : 'x')),
-      amount != null ? h('div', { class: 'big' }, fmt(amount), h('small', { class: 'muted', style: { fontSize: '16px' } }, ' ZEC')) : null,
+      amount != null ? h('div', { class: 'big' }, fmt(amount), h('small', { class: 'muted', style: { fontSize: '16px' } }, ' ' + UNIT())) : null,
       h('div', { style: { fontWeight: 700 } }, title),
       sub ? h('div', { class: 'muted small' }, sub) : null),
     checks.length ? h('div', { class: 'checks' }, checks.map(([kind, text]) => h('div', { class: 'check' }, h('span', { class: 'b ' + kind }, kind === 'x' ? '✕' : kind === 'w' ? '!' : '✓'), h('span', {}, text)))) : null,
@@ -170,6 +188,20 @@ function resultView({ ok, title, amount, sub, checks = [], actions = [] }) {
 
 // Wallet <-> mint round trip. Same device: instant. Different devices: QR there and back.
 function mintExchange(title, req, finish) {
+  if (remote()) {
+    sheet(title, async (ctx) => {
+      const wait = h('div', { class: 'result' }, h('div', { class: 'muted' }, req.withdraw ? 'Sending ZEC on-chain… this can take a minute.' : 'Talking to the mint…'));
+      ctx.body.append(wait);
+      try {
+        const resp = await api(remote(), '/api/claim', req, { timeoutMs: req.withdraw ? 600000 : 30000 });
+        ctx.body.replaceChildren(finish(resp, ctx));
+      } catch (e) {
+        ctx.body.replaceChildren(resultView({ ok: false, title: 'Not finished yet', sub: e.message, checks: [['w', 'Nothing is lost. Your wallet kept the request and will send the exact same one again, so it cannot be counted twice.']], actions: [h('button', { class: 'btn primary', style: { flex: 1 }, onclick: () => { ctx.close(); retryClaim(); } }, 'Try again')] }));
+      }
+      save();
+    }, render);
+    return;
+  }
   if (localMintServesWallet()) {
     const resp = req.type === 'deposit' ? mint.deposit(req) : mint.claim(req);
     save();
@@ -212,7 +244,7 @@ function scanMintAnswer(ctx, shown, finish) {
 function finishDeposit(resp) {
   if (resp.type !== 'minted') throw new Error('That is not a deposit answer');
   const amt = wallet.finishDeposit(resp);
-  return resultView({ ok: true, title: 'Deposited (simulated)', amount: amt, checks: [['ok', 'Every note checked against the mint proof (DLEQ)'], ['w', 'Demo build: no real ZEC was moved']] });
+  return resultView({ ok: true, title: realChain() ? 'Deposit received' : 'Deposited (simulated)', amount: amt, checks: [['ok', 'Every note checked against the mint proof (DLEQ)'], realChain() ? ['ok', `Backed by ${UNIT()} the mint received on-chain`] : ['w', 'Demo mint: no real ZEC was moved']] });
 }
 function finishClaim(resp) {
   if (resp.type !== 'claimed') throw new Error('That is not a claim answer');
@@ -232,8 +264,9 @@ function finishClaim(resp) {
     checks: [
       ['ok', 'Offline payments are now final'],
       ['ok', 'Notes re-split so you can pay most amounts offline again'],
-      ...(r.withdrawn ? [['w', `${fmt(r.withdrawn)} ZEC withdrawn (simulated tx ${r.tx.slice(0, 12)}…)`]] : []),
+      ...(r.withdrawn ? [[realChain() ? 'ok' : 'w', `${fmt(r.withdrawn)} ${UNIT()} sent${r.fee ? ` (fee ${fmt(r.fee)})` : ''}${realChain() ? '' : ' (simulated)'}`]] : []),
     ],
+    actions: r.tx && realChain() ? [h('button', { class: 'btn', style: { flex: 1 }, onclick: () => copyText(r.tx) }, icon('copy'), 'Copy transaction id')] : [],
   });
 }
 
@@ -245,26 +278,32 @@ const VIEWS = {
     if (!wallet.mint) {
       out.push(h('div', { class: 'card' },
         h('h3', {}, 'Connect to a mint'),
-        h('p', {}, 'The mint holds ZEC and signs ecash notes. Scan its code once, then you can pay and verify fully offline.'),
+        h('p', {}, 'A mint holds the ZEC and signs your ecash notes. Connect once, then you can pay and verify fully offline.'),
         h('div', { class: 'row wrap', style: { marginTop: '10px' } },
-          h('button', { class: 'btn primary', onclick: connectMint }, icon('scan'), 'Scan mint code'),
+          h('button', { class: 'btn primary', onclick: connectMint }, icon('mint'), 'Connect a mint'),
           mint ? h('button', { class: 'btn', onclick: () => { wallet.setMint(mint.info()); save(); toast('Connected to ' + mint.name); render(); } }, 'Use the mint on this device') : null,
           h('button', { class: 'btn ghost', onclick: () => go('demo') }, icon('play'), 'Try the demo'))));
     }
     out.push(h('div', { class: 'card balance' },
       h('div', { class: 'row' }, h('div', { class: 'lbl' }, 'Balance'), h('div', { class: 'sp', style: { flex: 1 } }), h('span', { class: 'chip pq' }, icon('atom'), 'Quantum-safe transfers')),
-      h('div', { class: 'big' }, fmt(b.total), h('small', {}, 'ZEC')),
+      h('div', { class: 'big' }, fmt(b.total), h('small', {}, UNIT())),
       h('div', { class: 'split' },
         h('div', {}, h('b', {}, fmt(b.settled)), h('span', {}, 'Settled at mint')),
         h('div', {}, h('b', { class: b.offline ? 'pos' : '' }, fmt(b.offline)), h('span', {}, 'Received offline'))),
-      h('p', { class: 'small', style: { margin: '10px 0 0' } }, b.total ? `Pay any amount up to ${fmt(b.reach)} ZEC offline${b.reach < b.total ? ', or settle at the mint to re-split your notes and raise this' : ''}.` : 'No notes yet.')));
+      h('p', { class: 'small', style: { margin: '10px 0 0' } }, b.total ? `Pay any amount up to ${fmt(b.reach)} ${UNIT()} offline${b.reach < b.total ? ', or settle at the mint to re-split your notes and raise this' : ''}.` : 'No notes yet.')));
     if (wallet.mint) {
       out.push(h('div', { class: 'grid3', style: { marginBottom: '12px' } },
-        h('button', { class: 'btn tall', onclick: depositFlow }, icon('plus'), 'Add ZEC'),
+        h('button', { class: 'btn tall', onclick: depositFlow }, icon('plus'), remote() ? 'Deposit' : 'Add ZEC'),
         h('button', { class: 'btn tall', onclick: () => claimFlow(), disabled: !b.count }, icon('refresh'), 'Settle'),
         h('button', { class: 'btn tall', onclick: withdrawFlow, disabled: !b.count }, icon('out'), 'Withdraw')));
+      for (const q of wallet.s.deposits || []) {
+        out.push(h('div', { class: 'banner' }, `Deposit of ${fmt(q.amount)} ${UNIT()} waiting. `, h('a', { href: '#', onclick: (e) => { e.preventDefault(); depositSheet(q); } }, 'Open')));
+      }
+      if (remote() && wallet.s.pendingClaim) {
+        out.push(h('div', { class: 'banner' }, 'Your last request to the mint did not get an answer. ', h('a', { href: '#', onclick: (e) => { e.preventDefault(); retryClaim(); } }, 'Send it again')));
+      }
       const pend = wallet.s.pendingClaim || Object.keys(wallet.s.pending).length;
-      if (pend && !localMintServesWallet()) {
+      if (pend && !localMintServesWallet() && !remote()) {
         out.push(h('div', { class: 'banner' }, 'A mint request is waiting for its answer. ', h('a', { href: '#', onclick: (e) => { e.preventDefault(); sheet('Mint answer', (ctx) => scanMintAnswer(ctx, null, (resp) => (resp.type === 'minted' ? finishDeposit(resp) : finishClaim(resp))), render); } }, 'Scan answer')));
       }
       if (b.offline) out.push(h('div', { class: 'banner' }, `${fmt(b.offline)} ZEC was received offline. It verified, but it becomes final only after you settle at the mint (that is when a double-spend would be caught).`));
@@ -283,9 +322,25 @@ const VIEWS = {
       h('p', {}, 'Every offline transfer is signed twice: a classic Schnorr signature and a post-quantum ML-DSA-44 signature (NIST FIPS 204). A payment is accepted only if both are valid, so even a future quantum computer that breaks elliptic curves could not redirect or forge a transfer.'),
       h('p', {}, 'Honest limit: the mint\'s blind signatures on the notes themselves are still classic (secp256k1). There is no standard post-quantum blind signature yet.'),
       h('p', {}, 'Your address: ', h('span', { class: 'mono' }, wallet.address))));
+    const restoreIn = h('input', { type: 'file', accept: '.json,application/json', style: { display: 'none' }, onchange: async (e) => {
+      const f = e.target.files[0];
+      if (!f) return;
+      try {
+        restoreWallet(JSON.parse(await f.text()));
+      } catch (err) {
+        toast('Not a qzec backup: ' + err.message, true);
+      }
+    } });
     out.push(h('details', { class: 'card' },
-      h('summary', {}, 'Settings'),
-      h('p', {}, 'Demo software. Deposits and withdrawals are simulated. Do not use real funds.'),
+      h('summary', {}, 'Backup and settings'),
+      h('p', {}, 'Your notes live only on this device. A backup file holds them and your keys, so keep it private and make a new one after you receive money.'),
+      h('div', { class: 'row wrap' },
+        h('button', { class: 'btn', onclick: downloadBackup }, icon('out'), 'Download backup'),
+        h('button', { class: 'btn', onclick: () => restoreIn.click() }, 'Restore from file'),
+        restoreIn),
+      h('hr', { class: 'sep' }),
+      wallet.mint ? h('p', { class: 'small' }, 'Mint: ', h('b', {}, wallet.mint.name), remote() ? h('span', { class: 'mono' }, ' · ' + remote()) : ' · on this device') : null,
+      h('p', {}, realChain() ? (net() === 'test' ? 'Connected to a testnet mint: TAZ are test coins with no value.' : 'Early software. Keep amounts small.') : 'Demo mint: deposits and withdrawals are simulated. Do not use real funds.'),
       h('div', { class: 'row wrap' },
         wallet.mint ? h('button', { class: 'btn', onclick: connectMint }, 'Change mint') : null,
         h('button', { class: 'btn danger', onclick: () => {
@@ -342,9 +397,9 @@ const VIEWS = {
           else toast('That is not a qz1 address', true);
           ctx.close();
         } })) }, icon('scan'), 'Scan')),
-        h('label', { class: 'f' }, 'Amount (ZEC)'),
+        h('label', { class: 'f' }, `Amount (${UNIT()})`),
         amt,
-        h('div', { class: 'hint' }, `Balance ${fmt(b.total)} ZEC · pay offline up to ${fmt(b.reach)} ZEC (no change offline, like cash)`),
+        h('div', { class: 'hint' }, `Balance ${fmt(b.total)} ${UNIT()} · pay offline up to ${fmt(b.reach)} (no change offline, like cash)`),
         err,
         h('button', { class: 'btn primary block', style: { marginTop: '14px' }, onclick: create }, icon('send'), 'Create payment')),
       h('details', { class: 'card' },
@@ -378,6 +433,29 @@ const VIEWS = {
   },
 
   mint() {
+    const remoteCard = remote() ? (() => {
+      const st = wallet.mint.status || {};
+      const card = h('div', { class: 'card' },
+        h('div', { class: 'row' }, h('h3', { style: { flex: 1 } }, wallet.mint.name), h('span', { class: 'chip ' + (net() === 'test' ? 'gold' : 'ok') }, net() === 'test' ? 'Testnet' : 'Mainnet')),
+        h('p', { class: 'mono' }, remote()),
+        h('div', { class: 'grid3', style: { marginTop: '10px' } },
+          h('div', { class: 'stat' }, h('b', { 'data-k': 'onchain' }, st.onchainZats != null ? fmt(Math.floor(st.onchainZats / 1000)) : '…'), h('span', {}, `${UNIT()} held on-chain`)),
+          h('div', { class: 'stat' }, h('b', { 'data-k': 'out' }, st.outstandingUnits != null ? fmt(st.outstandingUnits) : '…'), h('span', {}, 'Ecash issued')),
+          h('div', { class: 'stat' }, h('b', { 'data-k': 'h' }, st.height ?? '…'), h('span', {}, 'Block height'))),
+        h('p', { class: 'small', 'data-k': 'sync' }, st.synced ? 'Synced with the Zcash network.' : 'Checking…'),
+        h('p', { class: 'tiny' }, 'If "held on-chain" is at least "ecash issued", every note is backed by real coins.'));
+      fetchMintInfo(remote()).then((i) => {
+        const s2 = i.status || {};
+        card.querySelector('[data-k=onchain]').textContent = s2.onchainZats != null ? fmt(Math.floor(s2.onchainZats / 1000)) : '?';
+        card.querySelector('[data-k=out]').textContent = fmt(s2.outstandingUnits || 0);
+        card.querySelector('[data-k=h]').textContent = s2.height ?? '?';
+        card.querySelector('[data-k=sync]').textContent = s2.synced ? `Synced with the Zcash network ${Math.max(0, Math.round((Date.now() - s2.lastSync) / 60000))} min ago.` : 'The mint is still syncing with the Zcash network.';
+      }).catch((e) => (card.querySelector('[data-k=sync]').textContent = e.message));
+      return card;
+    })() : null;
+    if (remoteCard) {
+      return [remoteCard, h('details', { class: 'card' }, h('summary', {}, 'Run a demo mint on this device'), h('p', {}, 'For offline demos you can also turn this device into a small mint that talks to wallets by QR code. It has no real ZEC.'), h('button', { class: 'btn', onclick: () => { delete wallet.s.mintUrl; wallet.s.mint = wallet.s.notes.length ? wallet.s.mint : null; save(); render(); } }, wallet.s.notes.length ? 'Settle or withdraw your notes first' : 'Disconnect from the online mint'))];
+    }
     if (!mint) {
       const name = h('input', { class: 'in', value: 'Community mint', maxlength: 40 });
       return [
@@ -441,6 +519,12 @@ const VIEWS = {
     ];
   },
 
+  about() {
+    const box = h('div', { class: 'about' });
+    viewCleanup.push(renderAbout(box, go));
+    return [box];
+  },
+
   demo() {
     const box = h('div');
     viewCleanup.push(renderDemo(box));
@@ -449,24 +533,71 @@ const VIEWS = {
 };
 
 // ---------- flows ----------
+async function connectRemote(url, { quiet = false } = {}) {
+  const base = normalizeMintUrl(url);
+  const info = await fetchMintInfo(base);
+  wallet.setMint(info);
+  wallet.s.mintUrl = base;
+  save();
+  if (!quiet) toast('Connected to ' + info.name);
+  render();
+  return info;
+}
 function connectMint() {
-  sheet('Connect a mint', (ctx) => scanInto(ctx.body, {
-    hint: 'On the mint device: Mint → Show mint code.',
-    onCleanup: ctx.onCleanup,
-    onText: async (t) => {
-      const info = await decodeOrToast(t);
-      ctx.close();
-      if (!info) return;
+  sheet('Connect a mint', (ctx) => {
+    const url = h('input', { class: 'in', placeholder: 'https://your-mint.up.railway.app', autocomplete: 'off', spellcheck: 'false', inputmode: 'url' });
+    const err = h('div', { class: 'err' });
+    const go1 = h('button', { class: 'btn primary block', style: { marginTop: '12px' }, onclick: async () => {
+      err.textContent = '';
+      go1.disabled = true;
       try {
-        wallet.setMint(info);
-        save();
-        toast('Connected to ' + info.name);
+        await connectRemote(url.value);
+        ctx.close();
       } catch (e) {
-        toast(e.message, true);
+        err.textContent = e.message;
       }
-      render();
-    },
-  }));
+      go1.disabled = false;
+    } }, 'Connect');
+    ctx.body.append(
+      h('label', { class: 'f', style: { marginTop: 0 } }, 'Online mint address'), url, err, go1,
+      h('p', { class: 'hint' }, 'An online mint takes real Zcash deposits and pays withdrawals. Anyone can run one from the qzec source code.'),
+      h('hr', { class: 'sep' }),
+      h('div', { class: 'row wrap' },
+        h('button', { class: 'btn', onclick: () => {
+          ctx.close();
+          sheet('Scan mint code', (c2) => scanInto(c2.body, {
+            hint: 'On a device running a demo mint: Mint → Show mint code.',
+            onCleanup: c2.onCleanup,
+            onText: async (t) => {
+              const info = await decodeOrToast(t);
+              c2.close();
+              if (!info) return;
+              try {
+                wallet.setMint(info);
+                delete wallet.s.mintUrl;
+                save();
+                toast('Connected to ' + info.name);
+              } catch (e) {
+                toast(e.message, true);
+              }
+              render();
+            },
+          }));
+        } }, icon('scan'), 'Scan a demo mint code'),
+        mint ? h('button', { class: 'btn', onclick: () => {
+          try {
+            wallet.setMint(mint.info());
+            delete wallet.s.mintUrl;
+            save();
+            ctx.close();
+            toast('Connected to ' + mint.name);
+            render();
+          } catch (e) {
+            toast(e.message, true);
+          }
+        } }, 'Use the demo mint on this device') : null));
+    setTimeout(() => url.focus(), 50);
+  });
 }
 
 function amountSheet(title, label, cta, onOk) {
@@ -488,12 +619,111 @@ function amountSheet(title, label, cta, onOk) {
   });
 }
 function depositFlow() {
-  amountSheet('Add ZEC (demo deposit)', 'Amount (ZEC)', 'Request notes', (a) => {
-    const req = wallet.depositRequest(a);
-    save();
-    mintExchange('Deposit', req, finishDeposit);
+  if (!remote()) {
+    amountSheet('Add ZEC (demo deposit)', 'Amount (ZEC)', 'Request notes', (a) => {
+      const req = wallet.depositRequest(a);
+      save();
+      mintExchange('Deposit', req, finishDeposit);
+    });
+    return;
+  }
+  const max = wallet.mint.limits?.maxDeposit;
+  amountSheet(`Deposit ${UNIT()}`, `Amount (${UNIT()})${max ? ` · max ${fmt(max)}` : ''}`, 'Get deposit address', async (a) => {
+    try {
+      const q = await api(remote(), '/api/deposit/quote', { amount: a });
+      wallet.s.deposits = [...(wallet.s.deposits || []), { id: q.id, amount: q.amount, createdAt: Date.now() }];
+      save();
+      render();
+      depositSheet(q);
+    } catch (e) {
+      toast(e.message, true);
+    }
   });
 }
+
+// Shows where to send ZEC, waits for the mint to see it on-chain, then collects the notes.
+function depositSheet(q0) {
+  sheet(`Deposit ${fmt(q0.amount)} ${UNIT()}`, async (ctx) => {
+    let alive = true;
+    ctx.onCleanup(() => (alive = false));
+    const status = h('div', { class: 'banner' }, 'Loading…');
+    const holder = h('div');
+    ctx.body.append(status, holder);
+    let q;
+    try {
+      q = await api(remote(), `/api/deposit/${q0.id}`);
+    } catch (e) {
+      status.textContent = e.message;
+      return;
+    }
+    const cv = h('canvas');
+    drawQR(cv, q.uri, { size: Math.min(280, window.innerWidth - 90) });
+    holder.append(
+      h('p', { class: 'small muted', style: { marginTop: 0 } }, `Scan with a Zcash wallet (Zashi, Zingo, YWallet…). The code already holds the amount and the memo.`),
+      h('div', { class: 'qrbox' }, cv),
+      h('div', { class: 'row wrap', style: { justifyContent: 'center', marginBottom: '10px' } },
+        h('a', { class: 'btn primary', href: q.uri }, 'Open in wallet app'),
+        h('button', { class: 'btn', onclick: () => copyText(q.uri) }, icon('copy'), 'Copy payment link')),
+      h('details', {},
+        h('summary', { class: 'small muted', style: { cursor: 'pointer' } }, 'Paying by hand? Address, amount and memo'),
+        h('div', { class: 'kv', style: { marginTop: '8px' } },
+          h('span', {}, 'Amount'), h('span', {}, `${(q.zats / 1e8).toFixed(8).replace(/0+$/, '').replace(/\.$/, '')} ${UNIT()}`),
+          h('span', {}, 'Memo (required)'), h('span', { class: 'mono' }, q.memo)),
+        h('div', { class: 'mono', style: { margin: '8px 0' } }, q.address),
+        h('div', { class: 'row wrap' },
+          h('button', { class: 'btn', onclick: () => copyText(q.address) }, 'Copy address'),
+          h('button', { class: 'btn', onclick: () => copyText(q.memo) }, 'Copy memo'))));
+    const drop = () => {
+      wallet.s.deposits = (wallet.s.deposits || []).filter((d) => d.id !== q0.id);
+      save();
+    };
+    const show = (st) => {
+      if (st === 'waiting') status.replaceChildren(h('b', {}, 'Waiting for your payment. '), 'It shows up after one block confirmation (about 75 seconds), checked every minute. You can close this, it keeps waiting.');
+      else if (st === 'paid') status.replaceChildren(h('b', {}, 'Payment confirmed. '), 'Collecting your notes…');
+      else if (st === 'expired') status.replaceChildren('This deposit request expired. If you already paid, contact the mint operator with the memo.');
+    };
+    show(q.state);
+    const collect = async () => {
+      const rec = (wallet.s.deposits || []).find((d) => d.id === q0.id) || { id: q0.id, amount: q.amount };
+      if (!rec.req) {
+        rec.req = wallet.depositRequest(q.amount);
+        wallet.s.deposits = [...(wallet.s.deposits || []).filter((d) => d.id !== q0.id), rec];
+        save();
+      }
+      const resp = await api(remote(), `/api/deposit/${q0.id}/issue`, rec.req);
+      const view = finishDeposit(resp);
+      drop();
+      ctx.body.replaceChildren(view);
+      render();
+    };
+    while (alive) {
+      try {
+        if (q.state === 'paid') {
+          show('paid');
+          await collect();
+          return;
+        }
+        if (q.state === 'issued') {
+          status.replaceChildren('Notes for this deposit were already collected.');
+          drop();
+          return;
+        }
+        if (q.state === 'expired') {
+          drop();
+          return show('expired');
+        }
+        await new Promise((r) => setTimeout(r, 8000));
+        if (!alive) return;
+        q = await api(remote(), `/api/deposit/${q0.id}`);
+        show(q.state);
+      } catch (e) {
+        status.replaceChildren(h('b', {}, 'Connection problem. '), e.message, ' Retrying…');
+        await new Promise((r) => setTimeout(r, 8000));
+      }
+    }
+  }, render);
+}
+
 function claimFlow(withdraw = null) {
   try {
     const req = wallet.claimRequest({ withdraw });
@@ -503,22 +733,57 @@ function claimFlow(withdraw = null) {
     toast(e.message, true);
   }
 }
+function retryClaim() {
+  const req = wallet.s.pendingClaim?.req;
+  if (!req) return toast('Nothing to resend');
+  mintExchange(req.withdraw ? 'Withdraw' : 'Settle at mint', req, finishClaim);
+}
 function withdrawFlow() {
-  sheet('Withdraw to Zcash', (ctx) => {
-    const to = h('input', { class: 'in', placeholder: 'u1… or t1…', spellcheck: 'false' });
+  sheet(`Withdraw ${UNIT()}`, (ctx) => {
+    const n = net();
+    const fee = wallet.mint.fees?.withdraw || 0;
+    const to = h('input', { class: 'in', placeholder: n === 'test' ? 'utest1…' : 'u1… or t1…', spellcheck: 'false', autocomplete: 'off' });
     const amt = h('input', { class: 'in amt', placeholder: '0.00', inputmode: 'decimal' });
     const err = h('div', { class: 'err' });
-    ctx.body.append(h('div', { class: 'banner' }, 'Simulated: the mint returns a fake transaction id.'),
-      h('label', { class: 'f' }, 'Zcash address'), to, h('label', { class: 'f' }, 'Amount (ZEC)'), amt, err,
+    const b = wallet.balance();
+    ctx.body.append(
+      realChain() ? h('div', { class: 'banner' }, `The mint sends real ${UNIT()} on-chain.${fee ? ` Network fee: ${fmt(fee)} ${UNIT()}.` : ''}`) : h('div', { class: 'banner' }, 'Demo mint: the transaction id is simulated.'),
+      h('label', { class: 'f' }, `Zcash ${n === 'test' ? 'testnet ' : ''}address`), to,
+      h('label', { class: 'f' }, `Amount (${UNIT()})`), amt,
+      h('div', { class: 'hint' }, `Available ${fmt(b.total)} ${UNIT()}${fee ? `, so up to ${fmt(Math.max(0, b.total - fee))} after the fee` : ''}`),
+      err,
       h('button', { class: 'btn primary block', style: { marginTop: '14px' }, onclick: () => {
         const a = toUnits(amt.value);
-        if (!/^(t1|t3|zs|u1)[0-9a-zA-Z]{20,}$/.test(to.value.trim())) return (err.textContent = 'Enter a Zcash address (u1…, zs… or t1…)');
+        const addr = to.value.trim();
+        if (!isZcashAddress(addr, n || undefined)) return (err.textContent = n === 'test' ? 'Enter a testnet address (utest1…, ztestsapling1… or tm…)' : 'Enter a Zcash address (u1…, zs… or t1…)');
         if (!(a > 0)) return (err.textContent = 'Enter an amount');
+        if (a + fee > b.total) return (err.textContent = 'Not enough balance for this amount plus the fee');
         ctx.close();
-        claimFlow({ amount: a, to: to.value.trim() });
+        claimFlow({ amount: a, to: addr, fee });
       } }, 'Withdraw'));
   });
 }
+
+function downloadBackup() {
+  const data = JSON.stringify({ qzecBackup: 1, at: new Date().toISOString(), wallet: wallet.toJSON() }, null, 1);
+  const a = h('a', { href: URL.createObjectURL(new Blob([data], { type: 'application/json' })), download: `qzec-wallet-${new Date().toISOString().slice(0, 10)}.json` });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  toast('Backup downloaded. Keep it private.');
+}
+function restoreWallet(j) {
+  const st = j?.qzecBackup ? j.wallet : null;
+  if (!st?.seed || !Array.isArray(st.notes)) throw new Error('missing wallet data');
+  const w = new Wallet(st);
+  const cur = wallet.balance().total;
+  if (!confirm(`Replace this wallet with the backup (${w.address.slice(0, 12)}…, ${fmt(w.balance().total)} in notes)?${cur ? ` The current wallet holds ${fmt(cur)} and will be removed unless you back it up first.` : ''}`)) return;
+  wallet = w;
+  save();
+  toast('Wallet restored');
+  render();
+}
+
 function receiveFlow() {
   sheet('Scan payment', (ctx) => scanInto(ctx.body, {
     hint: 'Hold steady until every frame is captured. Airplane mode is fine.',
@@ -566,6 +831,32 @@ function mintScanFlow() {
 }
 
 render();
+
+// ?mint=https://… in a shared link, or the app served by a mint server itself: connect automatically.
+(async () => {
+  const param = new URLSearchParams(location.search).get('mint');
+  if (param) history.replaceState(null, '', location.pathname + location.hash);
+  if (wallet.mint && wallet.s.notes.length) {
+    if (param) {
+      try {
+        if (normalizeMintUrl(param) !== remote()) toast('This wallet already holds notes from another mint. Settle or withdraw them first.', true);
+      } catch {
+        /* ignore */
+      }
+    }
+    return;
+  }
+  const candidates = param ? [param] : !wallet.mint && /^https:/.test(location.protocol) && !/github\.io$/.test(location.hostname) ? [location.origin + location.pathname.replace(/\/[^/]*$/, '')] : [];
+  for (const c of candidates) {
+    try {
+      await connectRemote(c, { quiet: !param });
+      if (param) go('wallet');
+      return;
+    } catch (e) {
+      if (param) toast('Could not connect to that mint: ' + e.message, true);
+    }
+  }
+})();
 
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
   navigator.serviceWorker.register('sw.js').catch(() => {});

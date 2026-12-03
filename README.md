@@ -1,8 +1,10 @@
-# qzec (web)
+# qzec
+
+![qzec: cash for Zcash, no internet needed](og.png)
 
 **Offline Zcash cash, with quantum-safe transfers.** Pay ZEC phone to phone with animated QR codes. No internet needed after the first visit.
 
-> Demo software. Deposits and withdrawals are **simulated** and the mint is custodial. Do not use real funds.
+> Early software, **testnet only** for now. Online mints take real Zcash testnet coins (TAZ, no value). The built-in demo mint is simulated. Do not send mainnet ZEC to a qzec mint yet.
 
 ## Get it
 
@@ -10,6 +12,12 @@
 - **Android APK:** [Releases](../../releases/latest) → download `qzec.apk`.
 
 Both are built automatically by GitHub Actions on every push to `main`.
+
+## What's on the site
+
+- **About** (first visit): what qzec is, how a payment works, why it is quantum-safe, what is real vs simulated, FAQ.
+- **Demo**: one mint and three phones run the full story with the real code.
+- **Wallet / Pay / Receive / Mint**: the working app.
 
 ## Try it
 
@@ -41,11 +49,28 @@ The camera needs HTTPS (or `localhost`). Every scan screen also has a *Paste the
 - Wallet keys live in the browser's localStorage.
 - Next steps: real ZEC deposits/withdrawals (lightwalletd, Orchard) and an Android build with Bluetooth mesh.
 
+## Run a mint
+
+A mint is a server with its own Zcash wallet: it issues notes for on-chain deposits and pays withdrawals. Anyone can run one. See **[DEPLOY.md](DEPLOY.md)** for Railway (testnet), about 10 minutes of setup plus the first build.
+
+```bash
+npm run dev:mint   # local mint on a simulated chain, http://localhost:8080
+```
+
+| Endpoint | What it does |
+|---|---|
+| `GET /api/info` | mint keys, network, fees, on-chain balance vs ecash issued |
+| `POST /api/deposit/quote` | a deposit address + unique memo + ZIP-321 link |
+| `GET /api/deposit/:id` | waiting / paid / issued |
+| `POST /api/deposit/:id/issue` | collect blind-signed notes for a paid deposit (safe to retry) |
+| `POST /api/claim` | settle notes, optionally withdraw on-chain (idempotent) |
+| `GET /api/admin` | operator status (Bearer `ADMIN_TOKEN`) |
+
 ## Develop
 
 ```bash
 npm install
-npm test        # crypto + protocol tests (Cashu vectors, double-spend, tampering, QR round trip)
+npm test        # protocol tests + end-to-end mint server tests on a simulated chain
 npm run build   # outputs dist/
 cd dist && python3 -m http.server 8080
 ```
@@ -60,5 +85,7 @@ Deploy `dist/` to any static host with HTTPS (Vercel, Netlify, GitHub Pages, Clo
 | `src/qr.js` | QR drawing and camera scanning |
 | `src/app.js`, `src/ui.js` | the app |
 | `src/demo.js` | the 3-phone simulator |
+| `src/remote.js` | talking to an online mint |
+| `server/` | the mint server (`index.js`), durable store, Zcash wallet backend (`zec.js`) |
 
 Libraries: `@noble/curves`, `@noble/hashes`, `@noble/post-quantum`, `qrcode-generator`, `jsqr`.

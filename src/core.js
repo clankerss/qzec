@@ -218,10 +218,22 @@ export class Mint {
     }
   }
 
-  claim(req) {
+  // Issue notes for an amount that was paid for elsewhere (a confirmed on-chain deposit).
+  issue(outputs, amount) {
+    const total = outputs.reduce((x, o) => x + o.a, 0);
+    if (total !== amount || total <= 0) throw new Error('outputs do not match the paid amount');
+    const sigs = this._sign(outputs);
+    this.s.reserve += total;
+    this._log(`Deposit ${fmt(total)} ZEC`);
+    return sigs;
+  }
+
+  // Check a claim without changing anything except the cheater record.
+  // opts.fee: withdrawal fee in units; opts.validateAddress(addr) -> bool
+  prepareClaim(req, opts = {}) {
     const fail = (reason, bad = []) => {
       this._log(`Claim rejected: ${reason}`);
-      return { type: 'claimed', id: req.id, ok: false, reason, bad };
+      return { ok: false, resp: { type: 'claimed', id: req.id, ok: false, reason, bad } };
     };
     try {
       if (req.mint !== this.id) return fail('notes are from another mint');
@@ -297,24 +309,53 @@ export class Mint {
       }
       const outTotal = req.outputs.reduce((x, o) => x + o.a, 0);
       const wd = req.withdraw ? req.withdraw.amount : 0;
-      if (outTotal + wd !== total) return fail('amounts do not add up');
-      if (wd && !/^(t1|t3|zs|u1)[0-9a-zA-Z]{20,}$/.test(req.withdraw.to)) return fail('invalid Zcash address');
-      const sigs = this._sign(req.outputs);
-      for (const [Y, full] of chains) this.s.spent[Y] = full;
-      this.s.redeemed += total;
-      let tx = null;
-      if (wd) {
-        this.s.reserve -= wd;
-        tx = bytesToHex(sha256(utf8ToBytes(req.id + req.withdraw.to + wd)));
-        this._log(`Withdraw ${fmt(wd)} ZEC to ${short(req.withdraw.to)} (simulated)`);
-      }
-      this._log(`Claimed ${fmt(total)} ZEC for ${short(claimV.signer)}`);
-      return { type: 'claimed', id: req.id, ok: true, sigs, tx, withdrawn: wd };
+      const fee = wd ? opts.fee || 0 : 0;
+      if (wd && !(Number.isInteger(wd) && wd > 0)) return fail('bad withdrawal amount');
+      if (wd && (req.withdraw.fee || 0) < fee) return fail(`withdrawal fee is ${fmt(fee)} ZEC`);
+      const paidFee = wd ? req.withdraw.fee || 0 : 0;
+      if (outTotal + wd + paidFee !== total) return fail('amounts do not add up');
+      const valid = opts.validateAddress || isZcashAddress;
+      if (wd && !valid(req.withdraw.to)) return fail('invalid Zcash address for this network');
+      return { ok: true, req, total, wd, fee: paidFee, chains, signer: claimV.signer };
     } catch (e) {
       return fail('malformed claim: ' + e.message);
     }
   }
+
+  // Apply a prepared claim: mark notes spent, sign new outputs.
+  commitClaim(prep, { tx = null } = {}) {
+    const { req, total, wd, fee, chains, signer } = prep;
+    for (const [Y] of chains) if (this.s.spent[Y]) throw new Error('note was spent concurrently');
+    const sigs = this._sign(req.outputs);
+    for (const [Y, full] of chains) this.s.spent[Y] = full;
+    this.s.redeemed += total;
+    if (wd) {
+      this.s.reserve -= wd + fee;
+      this.s.fees = (this.s.fees || 0) + fee;
+      this._log(`Withdraw ${fmt(wd)} ZEC to ${short(req.withdraw.to)}${tx ? ' tx ' + tx.slice(0, 10) + '…' : ''}`);
+    }
+    this._log(`Claimed ${fmt(total)} ZEC for ${short(signer)}`);
+    return { type: 'claimed', id: req.id, ok: true, sigs, tx, withdrawn: wd, fee };
+  }
+
+  // In-browser mint: prepare + commit with a simulated withdrawal.
+  claim(req) {
+    const prep = this.prepareClaim(req);
+    if (!prep.ok) return prep.resp;
+    const tx = prep.wd ? bytesToHex(sha256(utf8ToBytes(req.id + req.withdraw.to + prep.wd))) : null;
+    return this.commitClaim(prep, { tx });
+  }
 }
+
+// Zcash address shape check (mainnet or testnet). The server can be stricter per network.
+const B32 = '[02-9ac-hj-np-z]';
+const B58 = '[1-9A-HJ-NP-Za-km-z]';
+export const ZADDR = {
+  main: new RegExp(`^(u1${B32}{60,}|zs1${B32}{70,}|t[13]${B58}{33}|tex1${B32}{30,})$`),
+  test: new RegExp(`^(utest1${B32}{60,}|ztestsapling1${B32}{60,}|t[m2]${B58}{33}|textest1${B32}{30,})$`),
+};
+export const isZcashAddress = (a, network) =>
+  typeof a === 'string' && (network ? ZADDR[network]?.test(a) : ZADDR.main.test(a) || ZADDR.test.test(a));
 
 export const short = (a) => (a && a.length > 14 ? a.slice(0, 7) + '…' + a.slice(-5) : a || '?');
 
@@ -505,16 +546,20 @@ export class Wallet {
     if (!this.s.notes.length) throw new Error('nothing to claim');
     const total = this.s.notes.reduce((x, n) => x + n.p.a, 0);
     const wd = withdraw ? withdraw.amount : 0;
-    if (wd > total) throw new Error('not enough balance');
-    const { outs, keep } = this._outputs(total - wd > 0 ? ladder(total - wd) : []);
+    const fee = withdraw ? withdraw.fee || 0 : 0;
+    if (wd + fee > total) throw new Error(fee ? `not enough balance (withdrawal fee is ${fmt(fee)} ZEC)` : 'not enough balance');
+    const rest = total - wd - fee;
+    const { outs, keep } = this._outputs(rest > 0 ? ladder(rest) : []);
     const id = bytesToHex(randomBytes(8));
     const ys = this.s.notes.map((n) => noteY(n.p));
     const claim = makeBundle(this.id, MINT_DEST, ys, outputsHash(outs));
     const b = {};
     for (const n of this.s.notes) for (const c of n.c) b[c] = this.s.bundles[c];
+    if (this.s.pendingClaim) delete this.s.pending[this.s.pendingClaim.id];
     this.s.pending[id] = keep;
-    this.s.pendingClaim = { id, ys };
-    return { type: 'claim', id, mint: this.s.mint.id, notes: this.s.notes.map((n) => ({ p: n.p, c: n.c })), b, claim, outputs: outs, withdraw };
+    const req = { type: 'claim', id, mint: this.s.mint.id, notes: this.s.notes.map((n) => ({ p: n.p, c: n.c })), b, claim, outputs: outs, withdraw };
+    this.s.pendingClaim = { id, ys, req };
+    return req;
   }
   finishClaim(resp) {
     const pc = this.s.pendingClaim;
@@ -537,8 +582,8 @@ export class Wallet {
     this.s.notes.push(...fresh);
     delete this.s.pendingClaim;
     this._gc();
-    if (resp.withdrawn) this._hist({ kind: 'withdraw', amount: resp.withdrawn, note: 'Withdrawn (simulated) tx ' + resp.tx.slice(0, 10) + '…' });
-    this._hist({ kind: 'claimed', amount: before - (resp.withdrawn || 0), note: 'Settled at mint' });
-    return { ok: true, amount: before, withdrawn: resp.withdrawn || 0, tx: resp.tx };
+    if (resp.withdrawn) this._hist({ kind: 'withdraw', amount: resp.withdrawn + (resp.fee || 0), note: `Withdrawn on-chain${resp.fee ? ` (fee ${fmt(resp.fee)})` : ''} · tx ${String(resp.tx).slice(0, 10)}…`, tx: resp.tx });
+    this._hist({ kind: 'claimed', amount: before - (resp.withdrawn || 0) - (resp.fee || 0), note: 'Settled at mint' });
+    return { ok: true, amount: before, withdrawn: resp.withdrawn || 0, fee: resp.fee || 0, tx: resp.tx };
   }
 }
