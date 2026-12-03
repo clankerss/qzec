@@ -1,0 +1,57 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - run: npm ci
+      - run: npm test
+      - name: Build web app
+        run: |
+          npm run build
+          cp icon-192.png icon-512.png og.png dist/
+
+      # Native Android shell (Capacitor) + qzec's NFC plugin and card-emulation service.
+      - run: npx cap add android
+      - run: node android-extras/patch.mjs
+      - run: npx cap sync android
+      - name: Build APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+      - run: cp android/app/build/outputs/apk/debug/app-debug.apk qzec.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qzec-apk
+          path: qzec.apk
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-${{ github.run_number }}
+          name: qzec Android build ${{ github.run_number }}
+          body: |
+            qzec for Android: offline Zcash cash with quantum-safe transfers.
+            Pay by animated QR or by tapping phones together (NFC, Android to Android).
+            Testnet only. Download qzec.apk on your phone and allow installing from your browser.
+            This is a debug-signed build: uninstall an older qzec build before installing this one.
+          files: qzec.apk
+          make_latest: true
