@@ -35,6 +35,12 @@ export function parseZec(s) {
   return Number(m[1] ? -z : z);
 }
 
+// "2026-12-03 10:20:30 +00:00:00" -> epoch ms (block time of the transaction)
+export function parseCsvTime(t) {
+  const m = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) ([+-]\d{2}):(\d{2})/.exec(t || '');
+  return m ? Date.parse(`${m[1]}T${m[2]}${m[3]}:${m[4]}`) : null;
+}
+
 // list-tx --mode csv rows: date,action,symbol,volume,currency,account,total,price,fee,fee_currency,memo
 export function parseCsvReceives(text) {
   const out = [];
@@ -42,7 +48,8 @@ export function parseCsvReceives(text) {
     const cols = line.split(',');
     if (cols.length < 11 || cols[1] !== 'RECEIVE') continue;
     const memo = cols.slice(10).join(',').trim();
-    out.push({ mined: cols[0].trim() !== '', time: cols[0].trim(), zats: parseZec(cols[3]), memo });
+    const time = cols[0].trim();
+    out.push({ mined: time !== '', time, timeMs: parseCsvTime(time), zats: parseZec(cols[3]), memo });
   }
   return out;
 }
@@ -130,8 +137,8 @@ export class SimBackend {
     return txid;
   }
   // test helper: pretend someone paid the mint
-  pay(zats, memo, mined = true) {
-    this.rx.push({ mined, time: new Date().toISOString(), zats, memo });
+  pay(zats, memo, mined = true, ageMs = 3600000) {
+    this.rx.push({ mined, time: mined ? 'sim' : '', timeMs: mined ? Date.now() - ageMs : null, zats, memo });
   }
 }
 

@@ -91,15 +91,15 @@ export function renderAbout(box, go) {
     ['Tap phones to pay over NFC (Android app)', 'New'],
     ['Double-spend caught at settlement, cheater named', 'Working'],
     ['Works offline after the first visit', 'Working'],
-    ['Real ZEC deposits and withdrawals through an online mint', 'Testnet'],
-    ['Mainnet', 'Not yet'],
+    ['Real ZEC deposits and withdrawals through an online mint', 'Beta'],
+    ['Testnet mints (TAZ, free test coins)', 'Working'],
     ['Post-quantum blind signatures at the mint', 'Not yet'],
     ['Bluetooth mesh between phones', 'Not yet'],
   ];
   const real = h('section', { class: 'ab-sec' },
     h('h2', {}, 'What is real, what is not (yet)'),
-    h('div', { class: 'ab-table' }, status.map(([what, st]) => h('div', { class: 'ab-tr' }, h('span', {}, what), h('span', { class: 'ab-st ' + (st === 'Working' ? 'w' : st === 'Testnet' || st === 'New' ? 's' : 'n') }, st)))),
-    h('div', { class: 'banner', style: { marginTop: '12px' } }, 'Mints run on Zcash testnet for now (TAZ test coins, no value). Please do not send mainnet ZEC to a qzec mint yet.'));
+    h('div', { class: 'ab-table' }, status.map(([what, st]) => h('div', { class: 'ab-tr' }, h('span', {}, what), h('span', { class: 'ab-st ' + (st === 'Working' ? 'w' : st === 'Testnet' || st === 'New' || st === 'Beta' ? 's' : 'n') }, st)))),
+    h('div', { class: 'banner', style: { marginTop: '12px' } }, 'Mainnet is in beta with tiny limits: 0.01 ZEC per deposit and 0.1 ZEC for the whole mint. The mint holds the ZEC behind your notes until you withdraw, so only use amounts you are fine losing. Testnet mints (TAZ, no value) stay open for trying things out.'));
 
   const faqs = h('section', { class: 'ab-sec' },
     h('h2', {}, 'Questions'),
@@ -115,7 +115,7 @@ export function renderAbout(box, go) {
       h('button', { class: 'btn primary', onclick: () => go('demo') }, icon('play'), 'Watch the demo'),
       h('a', { class: 'btn', href: REPO, target: '_blank', rel: 'noopener' }, 'GitHub'),
       h('a', { class: 'btn', href: REPO + '/releases/latest', target: '_blank', rel: 'noopener' }, 'Android APK')),
-    h('p', { class: 'tiny' }, 'qzec is an independent open-source experiment, not affiliated with the Zcash Foundation or Electric Coin Co. Early software: testnet only for now.'));
+    h('p', { class: 'tiny' }, 'qzec is an independent open-source experiment, not affiliated with the Zcash Foundation or Electric Coin Co. Early software: mainnet is a small beta.'));
 
   box.append(hero, how, quantum, real, faqs, foot);
   return () => {

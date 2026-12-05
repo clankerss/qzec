@@ -1,0 +1,43 @@
+warning: in the working copy of 'DEPLOY.md', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'Dockerfile', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'README.md', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'android-extras/java/app/qzec/web/MainActivity.java', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'android-extras/java/app/qzec/web/NfcPayPlugin.java', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'android-extras/java/app/qzec/web/NfcPayload.java', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'android-extras/java/app/qzec/web/QzecHceService.java', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'android-extras/patch.mjs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'android-extras/res/xml/qzec_apdu.xml', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'build.mjs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'capacitor.config.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'icon.svg', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'index.html', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'manifest.webmanifest', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'package-lock.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'package.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'railway.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'server/index.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'server/store.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'server/zec.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/about.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/app.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/codec.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/core.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/crypto.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/demo.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/fountain.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/nfc.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/qr.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/remote.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/ui.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'sw.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'test/run.mjs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'test/server.mjs', LF will be replaced by CRLF the next time Git touches it
+ DEPLOY.md       | 75 [32m++++++++++++++++++++++++++++++++++++++++++[m[31m----[m
+ README.md       |  8 [32m+++[m[31m--[m
+ index.html      |  2 [32m++[m
+ server/index.js | 93 [32m+++++++++++++++++++++++++++++++++++++++++++++++++[m[31m--------[m
+ server/zec.js   | 13 [32m++++++[m[31m--[m
+ src/about.js    | 10 [32m+++[m[31m----[m
+ src/app.js      | 83 [32m+++++++++++++++++++++++++++++++++++++++++++++[m[31m-----[m
+ test/server.mjs | 81 [32m++++++++++++++++++++++++++++++++++++++++++++[m[31m-----[m
+ 8 files changed, 322 insertions(+), 43 deletions(-)

@@ -13,11 +13,15 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DATA = env.DATA_DIR || path.join(HERE, '..', 'data');
 const NETWORK = env.NETWORK === 'main' ? 'main' : 'test';
 const PORT = Number(env.PORT || 8080);
+const MAIN = NETWORK === 'main';
+const flag = (v) => /^(1|true|yes|on)$/i.test(String(v || ''));
 const CFG = {
-  name: env.MINT_NAME || (NETWORK === 'test' ? 'qzec testnet mint' : 'qzec mint'),
+  name: env.MINT_NAME || (MAIN ? 'qzec mint (beta)' : 'qzec testnet mint'),
   withdrawFee: Number(env.WITHDRAW_FEE_UNITS || 20), // 0.0002 ZEC, covers the ZIP-317 network fee
-  maxDeposit: Number(env.MAX_DEPOSIT_UNITS || (NETWORK === 'test' ? 1000000 : 10000)), // 10 TAZ / 0.1 ZEC
-  maxOutstanding: Number(env.MAX_OUTSTANDING_UNITS || (NETWORK === 'test' ? 100000000 : 100000)), // cap on total ecash
+  maxDeposit: Number(env.MAX_DEPOSIT_UNITS || (MAIN ? 1000 : 1000000)), // mainnet 0.01 ZEC, testnet 10 TAZ
+  maxOutstanding: Number(env.MAX_OUTSTANDING_UNITS || (MAIN ? 10000 : 100000000)), // mainnet 0.1 ZEC of ecash in total
+  minConfMinutes: Number(env.MIN_CONF_MINUTES ?? (MAIN ? 15 : 0)), // deposit must be this old on-chain (~12 blocks)
+  requireTerms: MAIN || flag(env.REQUIRE_TERMS),
   quoteTtlMin: Number(env.QUOTE_TTL_MIN || 60),
   syncSec: Number(env.SYNC_INTERVAL_SEC || 60),
   publicUrl: env.PUBLIC_URL || '',
@@ -27,8 +31,20 @@ const CFG = {
 const store = new Store(DATA);
 const lock = new Lock();
 const zec = backendFromEnv(env, DATA);
-const state = store.load(() => ({ mint: Mint.create(CFG.name).toJSON(), quotes: {}, journal: {}, done: {} }));
+const state = store.load(() => ({ mint: Mint.create(CFG.name).toJSON(), quotes: {}, journal: {}, done: {}, network: NETWORK }));
 state.done ||= {};
+state.network ||= 'test'; // data from before this field existed is always testnet
+if (state.network !== NETWORK) {
+  console.error(`Refusing to start: data in ${DATA} belongs to the ${state.network}net mint, but NETWORK=${NETWORK}. Use a separate volume for each network.`);
+  process.exit(1);
+}
+// Pause switches: environment variables, or the admin API (kept in state).
+state.pause ||= { deposits: false, withdrawals: false, reason: '' };
+const paused = () => ({
+  deposits: flag(env.PAUSE_DEPOSITS) || state.pause.deposits,
+  withdrawals: flag(env.PAUSE_WITHDRAWALS) || state.pause.withdrawals,
+  reason: state.pause.reason || (flag(env.PAUSE_DEPOSITS) || flag(env.PAUSE_WITHDRAWALS) ? 'paused by the operator' : ''),
+});
 if (env.MINT_NAME) state.mint.name = env.MINT_NAME;
 const mint = new Mint(state.mint);
 const log = (...a) => console.log(new Date().toISOString(), ...a);
@@ -54,11 +70,25 @@ async function syncOnce() {
     if (!mintAddress) mintAddress = await zec.address();
     const [bal, rx] = await Promise.all([zec.balance(), zec.receives()]);
     lastSync = { at: Date.now(), ok: true, error: null, height: bal.height, balance: bal };
+    // Safety stop: every unit of ecash must be backed by ZEC the mint holds on-chain.
+    const need = outstanding() * ZATS_PER_UNIT;
+    if (bal.total < need && !state.pause.withdrawals) {
+      state.pause = { ...state.pause, withdrawals: true, reason: 'automatic safety stop: on-chain balance below issued ecash' };
+      state.mint.log.unshift({ t: Date.now(), msg: `ALERT: on-chain ${bal.total} zats < ecash ${need} zats. Withdrawals paused.` });
+      log('ALERT solvency', bal.total, need);
+      await store.save();
+    }
     await lock.run(async () => {
       let changed = false;
       for (const q of Object.values(state.quotes)) {
         if (q.state !== 'waiting') continue;
-        const hit = rx.find((r) => r.memo === q.memo && r.mined && r.zats >= q.zats);
+        const confirmed = (r) => r.mined && (!CFG.minConfMinutes || (r.timeMs && Date.now() - r.timeMs >= CFG.minConfMinutes * 60000));
+        const seen = rx.find((r) => r.memo === q.memo && r.zats >= q.zats);
+        if (seen && !q.seenAt) {
+          q.seenAt = Date.now();
+          changed = true;
+        }
+        const hit = rx.find((r) => r.memo === q.memo && r.zats >= q.zats && confirmed(r));
         if (hit) {
           q.state = 'paid';
           q.paidAt = Date.now();
@@ -138,7 +168,10 @@ function info() {
     network: NETWORK,
     unit: { zatoshis: ZATS_PER_UNIT },
     fees: { withdraw: CFG.withdrawFee },
-    limits: { maxDeposit: CFG.maxDeposit },
+    limits: { maxDeposit: CFG.maxDeposit, maxOutstanding: CFG.maxOutstanding, room: Math.max(0, CFG.maxOutstanding - outstanding()), minConfMinutes: CFG.minConfMinutes },
+    beta: MAIN,
+    requireTerms: CFG.requireTerms,
+    paused: paused(),
     backend: zec.kind,
     status: {
       synced: lastSync.ok,
@@ -158,10 +191,13 @@ const routes = {
   'POST /api/deposit/quote': async (req) => {
     if (limited(req, 'q', 20)) return [429, { error: 'too many requests, try again in a minute' }];
     const b = await body(req);
+    if (paused().deposits) return [503, { error: 'Deposits are paused right now' + (paused().reason ? ` (${paused().reason})` : '') + '. Please try later.' }];
+    if (CFG.requireTerms && b.acceptedTerms !== true) return [400, { error: 'Please confirm you understand the beta terms first.' }];
     const amount = Number(b.amount);
     if (!Number.isInteger(amount) || amount <= 0) return [400, { error: 'amount must be a positive whole number of units' }];
     if (amount > CFG.maxDeposit) return [400, { error: `maximum deposit is ${fmt(CFG.maxDeposit)} ZEC` }];
-    if (outstanding() + amount > CFG.maxOutstanding) return [400, { error: 'this mint is full right now' }];
+    const pendingQ = Object.values(state.quotes).filter((q) => q.state === 'waiting' || q.state === 'paid').reduce((x, q) => x + q.amount, 0);
+    if (outstanding() + pendingQ + amount > CFG.maxOutstanding) return [400, { error: `This mint is full for now (beta limit ${fmt(CFG.maxOutstanding)} ZEC in total). Try a smaller amount or later.` }];
     if (!mintAddress) {
       await syncSoon();
       if (!mintAddress) return [503, { error: 'mint wallet is still starting, try again shortly' }];
@@ -181,7 +217,7 @@ const routes = {
     const q = state.quotes[id];
     if (!q) return [404, { error: 'unknown deposit' }];
     if (q.state === 'waiting' && Date.now() - lastSync.at > 15000) syncSoon();
-    return [200, { id: q.id, state: q.state, amount: q.amount, zats: q.zats, memo: q.memo, address: q.address, uri: zip321(q.address, q.zats, q.memo), expiresAt: q.expiresAt, lastSync: lastSync.at, height: lastSync.height }];
+    return [200, { id: q.id, state: q.state, seen: !!q.seenAt, confirmMinutes: CFG.minConfMinutes, amount: q.amount, zats: q.zats, memo: q.memo, address: q.address, uri: zip321(q.address, q.zats, q.memo), expiresAt: q.expiresAt, lastSync: lastSync.at, height: lastSync.height }];
   },
 
   'POST /api/deposit/:id/issue': async (req, id) => {
@@ -219,12 +255,18 @@ const routes = {
       }
       let tx = null;
       if (prep.wd) {
+        if (paused().withdrawals) return [200, { type: 'claimed', id: b.id, ok: false, reason: 'Withdrawals are paused right now' + (paused().reason ? ` (${paused().reason})` : '') + '. Your notes are safe; try again later.', bad: [] }];
         const zats = prep.wd * ZATS_PER_UNIT;
         let bal;
         try {
           bal = await zec.balance();
         } catch (e) {
           return [200, { type: 'claimed', id: b.id, ok: false, reason: 'mint wallet unavailable: ' + e.message, bad: [] }];
+        }
+        if (bal.total < outstanding() * ZATS_PER_UNIT) {
+          state.pause = { ...state.pause, withdrawals: true, reason: 'automatic safety stop: on-chain balance below issued ecash' };
+          await store.save();
+          return [200, { type: 'claimed', id: b.id, ok: false, reason: 'Withdrawals are paused by an automatic safety check. Your notes are safe.', bad: [] }];
         }
         if (bal.spendable < zats + CFG.withdrawFee * ZATS_PER_UNIT) {
           return [200, { type: 'claimed', id: b.id, ok: false, reason: 'the mint has not got enough confirmed ZEC to pay this right now. Try again later or withdraw less.', bad: [] }];
@@ -251,11 +293,31 @@ const routes = {
   },
 
   'GET /api/admin': async (req) => {
-    const tok = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
-    if (!CFG.admin || tok.length !== CFG.admin.length || !timingSafeEqual(Buffer.from(tok), Buffer.from(CFG.admin))) return [401, { error: 'unauthorized' }];
+    if (!isAdmin(req)) return [401, { error: 'unauthorized' }];
     const qs = Object.values(state.quotes).sort((a, b) => b.createdAt - a.createdAt).slice(0, 50).map(({ issued, ...q }) => q);
     return [200, { info: info(), address: mintAddress, sync: lastSync, stats: mint.stats(), fees: state.mint.fees || 0, quotes: qs, cheats: state.mint.cheats.slice(0, 20).map((c) => ({ cheater: c.cheater, amount: c.amount, notes: c.ys.length, t: c.t })), log: state.mint.log.slice(0, 50) }];
   },
+};
+
+const isAdmin = (req) => {
+  const tok = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  return CFG.admin && tok.length === CFG.admin.length && timingSafeEqual(Buffer.from(tok), Buffer.from(CFG.admin));
+};
+// Emergency switch: POST /api/admin/pause {"deposits": true, "withdrawals": true, "reason": "..."}
+routes['POST /api/admin/pause'] = async (req) => {
+  if (!isAdmin(req)) return [401, { error: 'unauthorized' }];
+  const b = await body(req);
+  return lock.run(async () => {
+    state.pause = {
+      deposits: typeof b.deposits === 'boolean' ? b.deposits : state.pause.deposits,
+      withdrawals: typeof b.withdrawals === 'boolean' ? b.withdrawals : state.pause.withdrawals,
+      reason: typeof b.reason === 'string' ? b.reason.slice(0, 140) : state.pause.reason,
+    };
+    if (!state.pause.deposits && !state.pause.withdrawals) state.pause.reason = '';
+    state.mint.log.unshift({ t: Date.now(), msg: `Operator set pause: deposits ${state.pause.deposits}, withdrawals ${state.pause.withdrawals}` });
+    await store.save();
+    return [200, { ok: true, paused: paused() }];
+  });
 };
 
 // test hook, only with the simulated backend
@@ -264,9 +326,16 @@ if (zec.kind === 'simulated') {
     const b = await body(req);
     const q = state.quotes[b.id];
     if (!q) return [404, { error: 'unknown deposit' }];
-    zec.pay(b.zats ?? q.zats, b.memo ?? q.memo, b.mined ?? true);
+    zec.pay(b.zats ?? q.zats, b.memo ?? q.memo, b.mined ?? true, b.ageMs ?? 3600000);
     await syncOnce();
     return [200, { ok: true, state: state.quotes[b.id].state }];
+  };
+  // pretend ZEC left the mint wallet (to test the safety stop)
+  routes['POST /api/dev/drain'] = async (req) => {
+    const b = await body(req);
+    zec.sent.push({ address: 'drain', zats: Number(b.zats) || 0, memo: '', txid: 'drain' });
+    await syncOnce();
+    return [200, { ok: true, paused: paused() }];
   };
 }
 
@@ -312,6 +381,6 @@ const server = http.createServer(async (req, res) => {
     if (!e.status) log('error', e);
   }
 });
-server.listen(PORT, () => log(`qzec mint "${mint.name}" (${mint.id}) on ${NETWORK}net, backend ${zec.kind}, port ${PORT}, data ${DATA}`));
+server.listen(PORT, () => log(`qzec mint "${mint.name}" (${mint.id}) on ${NETWORK}net, backend ${zec.kind}, port ${PORT}, data ${DATA}, max deposit ${fmt(CFG.maxDeposit)}, max total ${fmt(CFG.maxOutstanding)}, confirmations ${CFG.minConfMinutes} min`));
 
 export { server, state, zec, mint, syncOnce };

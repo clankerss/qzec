@@ -4,7 +4,7 @@
 
 **Offline Zcash cash, with quantum-safe transfers.** Pay ZEC phone to phone with animated QR codes. No internet needed after the first visit.
 
-> Early software, **testnet only** for now. Online mints take real Zcash testnet coins (TAZ, no value). The built-in demo mint is simulated. Do not send mainnet ZEC to a qzec mint yet.
+> Early software. **Mainnet is a small beta**: 0.01 ZEC per deposit, 0.1 ZEC for the whole mint, and the mint holds the ZEC behind your notes until you withdraw. Only use amounts you are fine losing. Testnet mints (TAZ, no value) stay open for trying it out. The built-in demo mint is simulated.
 
 ## Get it
 
@@ -47,11 +47,12 @@ The camera needs HTTPS (or `localhost`). Every scan screen also has a *Paste the
 - The mint's blind signatures are still classic secp256k1. There is no standard post-quantum blind signature yet.
 - No change offline (like cash). Notes come in a 1, 2, 4, 8… ladder so most amounts can be paid exactly. Settle to re-split.
 - Wallet keys live in the browser's localStorage.
-- Next steps: real ZEC deposits/withdrawals (lightwalletd, Orchard) and an Android build with Bluetooth mesh.
+- The mint is custodial: it holds the ZEC until you withdraw. Mainnet runs with tiny limits, a 15 minute confirmation wait, pause switches and an automatic stop if the on-chain balance ever falls below the ecash issued.
+- Next steps: Bluetooth mesh between phones, and post-quantum blind signatures when a standard exists.
 
 ## Run a mint
 
-A mint is a server with its own Zcash wallet: it issues notes for on-chain deposits and pays withdrawals. Anyone can run one. See **[DEPLOY.md](DEPLOY.md)** for Railway (testnet), about 10 minutes of setup plus the first build.
+A mint is a server with its own Zcash wallet: it issues notes for on-chain deposits and pays withdrawals. Anyone can run one. See **[DEPLOY.md](DEPLOY.md)** for Railway (testnet, plus a mainnet beta section), about 10 minutes of setup plus the first build.
 
 ```bash
 npm run dev:mint   # local mint on a simulated chain, http://localhost:8080
@@ -65,6 +66,7 @@ npm run dev:mint   # local mint on a simulated chain, http://localhost:8080
 | `POST /api/deposit/:id/issue` | collect blind-signed notes for a paid deposit (safe to retry) |
 | `POST /api/claim` | settle notes, optionally withdraw on-chain (idempotent) |
 | `GET /api/admin` | operator status (Bearer `ADMIN_TOKEN`) |
+| `POST /api/admin/pause` | pause or resume deposits and withdrawals (Bearer `ADMIN_TOKEN`) |
 
 ## Develop
 

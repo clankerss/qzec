@@ -45,6 +45,22 @@ const remote = () => wallet.s.mintUrl || null;
 const net = () => wallet.mint?.network || null; // 'test' | 'main' | null (demo mint)
 const UNIT = () => (net() === 'test' ? 'TAZ' : 'ZEC');
 const realChain = () => !!remote() && wallet.mint?.backend !== 'simulated';
+const beta = () => !!remote() && !!wallet.mint?.beta;
+const pausedNow = () => (remote() && wallet.mint?.paused) || {};
+// Pull the latest limits, pause switches and status from the online mint (same mint only).
+async function refreshMint() {
+  if (!remote() || !navigator.onLine) return;
+  try {
+    const i = await fetchMintInfo(remote());
+    if (i.id !== wallet.mint?.id) return;
+    const before = JSON.stringify([wallet.mint.paused, wallet.mint.limits, wallet.mint.beta]);
+    wallet.setMint(i);
+    save();
+    if (before !== JSON.stringify([i.paused, i.limits, i.beta])) render();
+  } catch {
+    /* offline or mint down: keep the last known info */
+  }
+}
 let NFC = { ok: false };
 nfcStatus().then((st) => {
   NFC = st;
@@ -289,6 +305,14 @@ const VIEWS = {
           mint ? h('button', { class: 'btn', onclick: () => { wallet.setMint(mint.info()); save(); toast('Connected to ' + mint.name); render(); } }, 'Use the mint on this device') : null,
           h('button', { class: 'btn ghost', onclick: () => go('demo') }, icon('play'), 'Try the demo'))));
     }
+    if (beta()) {
+      const L = wallet.mint.limits || {};
+      out.push(h('div', { class: 'banner' }, icon('warn'), ' ', h('b', {}, 'Mainnet beta. '), `Real ZEC, held by this mint until you withdraw. Keep it tiny: up to ${fmt(L.maxDeposit || 0)} ZEC per deposit, ${fmt(L.maxOutstanding || 0)} ZEC across all users. `, h('a', { href: '#', onclick: (e) => { e.preventDefault(); termsSheet(); } }, 'Read the beta terms')));
+    }
+    const P = pausedNow();
+    if (P.deposits || P.withdrawals) {
+      out.push(h('div', { class: 'banner bad' }, h('b', {}, `${P.deposits && P.withdrawals ? 'Deposits and withdrawals are' : P.deposits ? 'Deposits are' : 'Withdrawals are'} paused by the mint. `, ), P.reason ? `Reason: ${P.reason}. ` : '', 'Your notes are safe and offline payments still work.'));
+    }
     out.push(h('div', { class: 'card balance' },
       h('div', { class: 'row' }, h('div', { class: 'lbl' }, 'Balance'), h('div', { class: 'sp', style: { flex: 1 } }), h('span', { class: 'chip pq' }, icon('atom'), 'Quantum-safe transfers')),
       h('div', { class: 'big' }, fmt(b.total), h('small', {}, UNIT())),
@@ -470,19 +494,23 @@ const VIEWS = {
     const remoteCard = remote() ? (() => {
       const st = wallet.mint.status || {};
       const card = h('div', { class: 'card' },
-        h('div', { class: 'row' }, h('h3', { style: { flex: 1 } }, wallet.mint.name), h('span', { class: 'chip ' + (net() === 'test' ? 'gold' : 'ok') }, net() === 'test' ? 'Testnet' : 'Mainnet')),
+        h('div', { class: 'row' }, h('h3', { style: { flex: 1 } }, wallet.mint.name), h('span', { class: 'chip ' + (net() === 'test' ? 'gold' : 'ok') }, net() === 'test' ? 'Testnet' : beta() ? 'Mainnet beta' : 'Mainnet')),
         h('p', { class: 'mono' }, remote()),
         h('div', { class: 'grid3', style: { marginTop: '10px' } },
           h('div', { class: 'stat' }, h('b', { 'data-k': 'onchain' }, st.onchainZats != null ? fmt(Math.floor(st.onchainZats / 1000)) : '…'), h('span', {}, `${UNIT()} held on-chain`)),
           h('div', { class: 'stat' }, h('b', { 'data-k': 'out' }, st.outstandingUnits != null ? fmt(st.outstandingUnits) : '…'), h('span', {}, 'Ecash issued')),
           h('div', { class: 'stat' }, h('b', { 'data-k': 'h' }, st.height ?? '…'), h('span', {}, 'Block height'))),
         h('p', { class: 'small', 'data-k': 'sync' }, st.synced ? 'Synced with the Zcash network.' : 'Checking…'),
-        h('p', { class: 'tiny' }, 'If "held on-chain" is at least "ecash issued", every note is backed by real coins.'));
+        beta() ? h('p', { class: 'small' }, `Beta limits: ${fmt(wallet.mint.limits?.maxDeposit || 0)} ZEC per deposit, ${fmt(wallet.mint.limits?.maxOutstanding || 0)} ZEC in total. Deposits count after ${wallet.mint.limits?.minConfMinutes || 0} minutes on-chain.`) : null,
+        h('p', { class: 'small', 'data-k': 'pause' }, ''),
+        h('p', { class: 'tiny' }, 'If "held on-chain" is at least "ecash issued", every note is backed by real coins. If that ever stops being true, the mint pauses withdrawals by itself.'));
       fetchMintInfo(remote()).then((i) => {
         const s2 = i.status || {};
         card.querySelector('[data-k=onchain]').textContent = s2.onchainZats != null ? fmt(Math.floor(s2.onchainZats / 1000)) : '?';
         card.querySelector('[data-k=out]').textContent = fmt(s2.outstandingUnits || 0);
         card.querySelector('[data-k=h]').textContent = s2.height ?? '?';
+        const p2 = i.paused || {};
+        card.querySelector('[data-k=pause]').textContent = p2.deposits || p2.withdrawals ? `Paused: ${[p2.deposits && 'deposits', p2.withdrawals && 'withdrawals'].filter(Boolean).join(' and ')}${p2.reason ? ` (${p2.reason})` : ''}.` : '';
         card.querySelector('[data-k=sync]').textContent = s2.synced ? `Synced with the Zcash network ${Math.max(0, Math.round((Date.now() - s2.lastSync) / 60000))} min ago.` : 'The mint is still syncing with the Zcash network.';
       }).catch((e) => (card.querySelector('[data-k=sync]').textContent = e.message));
       return card;
@@ -661,10 +689,15 @@ function depositFlow() {
     });
     return;
   }
-  const max = wallet.mint.limits?.maxDeposit;
+  if (pausedNow().deposits) return toast('Deposits are paused by the mint right now. Try again later.', true);
+  if (wallet.mint.requireTerms && !(wallet.s.terms || {})[wallet.mint.id]) return termsSheet(depositFlow);
+  const L = wallet.mint.limits || {};
+  const max = L.maxDeposit != null && L.room != null ? Math.min(L.maxDeposit, L.room) : L.maxDeposit;
+  if (max === 0) return toast('This mint is full for now (beta limit reached). Try again later.', true);
   amountSheet(`Deposit ${UNIT()}`, `Amount (${UNIT()})${max ? ` · max ${fmt(max)}` : ''}`, 'Get deposit address', async (a) => {
     try {
-      const q = await api(remote(), '/api/deposit/quote', { amount: a });
+      if (max && a > max) throw new Error(`The most you can deposit right now is ${fmt(max)} ${UNIT()}`);
+      const q = await api(remote(), '/api/deposit/quote', { amount: a, acceptedTerms: !!(wallet.s.terms || {})[wallet.mint.id] });
       wallet.s.deposits = [...(wallet.s.deposits || []), { id: q.id, amount: q.amount, createdAt: Date.now() }];
       save();
       render();
@@ -672,6 +705,35 @@ function depositFlow() {
     } catch (e) {
       toast(e.message, true);
     }
+  });
+}
+
+// Beta terms: shown before the first deposit on a mainnet beta mint, and from the banner.
+function termsSheet(then = null) {
+  sheet('Before you deposit real ZEC', (ctx) => {
+    const L = wallet.mint.limits || {};
+    const items = [
+      'This is beta software. It may have bugs, and the mint can be paused at any time.',
+      'The mint operator holds the ZEC behind your notes until you withdraw. If the mint disappears, so does that ZEC.',
+      `Deposits are capped at ${fmt(L.maxDeposit || 0)} ZEC each and ${fmt(L.maxOutstanding || 0)} ZEC for the whole mint. Only deposit what you are fine losing.`,
+      'Your notes live only on this device. Back up your wallet (Settings) and do not clear the browser data.',
+      'Offline payments become final only when the receiver settles at the mint. That is when a double-spend is caught.',
+    ];
+    const boxes = items.map(() => h('input', { type: 'checkbox' }));
+    const ok = h('button', { class: 'btn primary block', style: { marginTop: '14px' }, disabled: true, onclick: () => {
+      wallet.s.terms = { ...(wallet.s.terms || {}), [wallet.mint.id]: Date.now() };
+      save();
+      ctx.close();
+      render();
+      if (then) then();
+    } }, then ? 'I understand, continue' : 'I understand');
+    const upd = () => (ok.disabled = !boxes.every((b) => b.checked));
+    boxes.forEach((b) => b.addEventListener('change', upd));
+    ctx.body.append(...[
+      h('p', { class: 'small', style: { marginTop: 0 } }, 'qzec mainnet is in beta. Please read and tick each line.'),
+      h('div', { class: 'checks' }, items.map((t, i) => h('label', { class: 'check', style: { cursor: 'pointer' } }, boxes[i], h('span', {}, t)))),
+      (wallet.s.terms || {})[wallet.mint.id] ? h('p', { class: 'tiny' }, 'You already accepted these on this device.') : null,
+      ok].filter(Boolean));
   });
 }
 
@@ -712,7 +774,9 @@ function depositSheet(q0) {
       save();
     };
     const show = (st) => {
-      if (st === 'waiting') status.replaceChildren(h('b', {}, 'Waiting for your payment. '), 'It shows up after one block confirmation (about 75 seconds), checked every minute. You can close this, it keeps waiting.');
+      const mins = q?.confirmMinutes || 0;
+      if (st === 'waiting' && q?.seen && mins) status.replaceChildren(h('b', {}, 'Payment seen on-chain. '), `For safety the mint waits about ${mins} minutes of confirmations before issuing notes. You can close this, it keeps waiting.`);
+      else if (st === 'waiting') status.replaceChildren(h('b', {}, 'Waiting for your payment. '), mins ? `After it is mined, the mint waits about ${mins} minutes of confirmations, checked every minute. You can close this, it keeps waiting.` : 'It shows up after one block confirmation (about 75 seconds), checked every minute. You can close this, it keeps waiting.');
       else if (st === 'paid') status.replaceChildren(h('b', {}, 'Payment confirmed. '), 'Collecting your notes…');
       else if (st === 'expired') status.replaceChildren('This deposit request expired. If you already paid, contact the mint operator with the memo.');
     };
@@ -780,7 +844,8 @@ function withdrawFlow() {
     const amt = h('input', { class: 'in amt', placeholder: '0.00', inputmode: 'decimal' });
     const err = h('div', { class: 'err' });
     const b = wallet.balance();
-    ctx.body.append(
+    ctx.body.append(...[
+      pausedNow().withdrawals ? h('div', { class: 'banner bad' }, h('b', {}, 'Withdrawals are paused by the mint. '), pausedNow().reason ? `Reason: ${pausedNow().reason}. ` : '', 'Your notes stay safe. Try again later.') : null,
       realChain() ? h('div', { class: 'banner' }, `The mint sends real ${UNIT()} on-chain.${fee ? ` Network fee: ${fmt(fee)} ${UNIT()}.` : ''}`) : h('div', { class: 'banner' }, 'Demo mint: the transaction id is simulated.'),
       h('label', { class: 'f' }, `Zcash ${n === 'test' ? 'testnet ' : ''}address`), to,
       h('label', { class: 'f' }, `Amount (${UNIT()})`), amt,
@@ -794,7 +859,7 @@ function withdrawFlow() {
         if (a + fee > b.total) return (err.textContent = 'Not enough balance for this amount plus the fee');
         ctx.close();
         claimFlow({ amount: a, to: addr, fee });
-      } }, 'Withdraw'));
+      } }, 'Withdraw')].filter(Boolean));
   });
 }
 
@@ -907,6 +972,7 @@ render();
 (async () => {
   const param = new URLSearchParams(location.search).get('mint');
   if (param) history.replaceState(null, '', location.pathname + location.hash);
+  refreshMint();
   if (wallet.mint && wallet.s.notes.length) {
     if (param) {
       try {
@@ -928,6 +994,9 @@ render();
     }
   }
 })();
+
+window.addEventListener('online', refreshMint);
+setInterval(refreshMint, 5 * 60000);
 
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
   navigator.serviceWorker.register('sw.js').catch(() => {});

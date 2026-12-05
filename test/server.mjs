@@ -8,18 +8,21 @@ import { Wallet } from '../src/core.js';
 
 const dir = mkdtempSync(path.join(os.tmpdir(), 'qzec-'));
 const PORT = 18000 + Math.floor(Math.random() * 1000);
-const base = `http://127.0.0.1:${PORT}`;
 let srv;
-const start = () => new Promise((res, rej) => {
-  srv = spawn(process.execPath, ['server/index.js'], { env: { ...process.env, ZEC_BACKEND: 'sim', DATA_DIR: dir, PORT: String(PORT), SYNC_INTERVAL_SEC: '3600', ADMIN_TOKEN: 'secret-token' }, stdio: ['ignore', 'pipe', 'pipe'] });
+let base = `http://127.0.0.1:${PORT}`;
+const start = (extra = {}, port = PORT, data = dir, quiet = false) => new Promise((res, rej) => {
+  base = `http://127.0.0.1:${port}`;
+  srv = spawn(process.execPath, ['server/index.js'], { env: { ...process.env, ZEC_BACKEND: 'sim', DATA_DIR: data, PORT: String(port), SYNC_INTERVAL_SEC: '3600', ADMIN_TOKEN: 'secret-token', ...extra }, stdio: ['ignore', 'pipe', 'pipe'] });
   srv.stdout.on('data', (d) => d.toString().includes('port') && res());
-  srv.stderr.on('data', (d) => process.stderr.write(d));
+  srv.stderr.on('data', (d) => quiet || process.stderr.write(d));
   srv.on('exit', (c) => rej(new Error('server exited ' + c)));
 });
-const api = async (p, body) => {
-  const r = await fetch(base + p, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {});
+const stop = async () => { srv.removeAllListeners('exit'); srv.kill(); await new Promise((r) => setTimeout(r, 300)); };
+const api = async (p, body, headers = {}) => {
+  const r = await fetch(base + p, body ? { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) } : { headers });
   return { status: r.status, j: await r.json() };
 };
+const ADMIN = { authorization: 'Bearer secret-token' };
 let pass = 0;
 const t = async (name, fn) => { try { await fn(); pass++; console.log('ok  ', name); } catch (e) { console.log('FAIL', name, '\n     ', e.message); process.exitCode = 1; } };
 
@@ -103,7 +106,7 @@ await t('double-spend across the server is caught and named', async () => {
   assert.ok(!r.j.ok); assert.equal(r.j.bad[0].cheater, alice.address);
 });
 await t('state survives a restart', async () => {
-  srv.removeAllListeners('exit'); srv.kill(); await new Promise((r) => setTimeout(r, 300));
+  await stop();
   await start();
   const { j } = await api('/api/info');
   assert.equal(j.id, info.id);
@@ -124,5 +127,67 @@ await t('bad input is handled', async () => {
   assert.equal((await api('/api/claim', { type: 'claim', mint: 'x' })).j.ok, false);
   const r = await fetch(base + '/api/claim', { method: 'POST', body: '{nope' }); assert.equal(r.status, 400);
 });
-srv.removeAllListeners('exit'); srv.kill();
+
+// ---------- mainnet beta rules ----------
+await stop();
+await t('mainnet refuses to start on testnet data', async () => {
+  await assert.rejects(start({ NETWORK: 'main' }, PORT + 1, dir, true), /exited 1/);
+});
+const mdir = mkdtempSync(path.join(os.tmpdir(), 'qzec-main-'));
+await start({ NETWORK: 'main' }, PORT + 2, mdir);
+const { j: minfo } = await api('/api/info');
+await t('mainnet: beta caps 0.01 per deposit, 0.1 total, 15 min confirmations', () => {
+  assert.equal(minfo.network, 'main'); assert.equal(minfo.beta, true); assert.equal(minfo.requireTerms, true);
+  assert.equal(minfo.limits.maxDeposit, 1000); assert.equal(minfo.limits.maxOutstanding, 10000); assert.equal(minfo.limits.minConfMinutes, 15);
+  assert.equal(minfo.paused.deposits, false);
+});
+await t('mainnet: quote needs accepted terms and respects the cap', async () => {
+  assert.equal((await api('/api/deposit/quote', { amount: 1000 })).status, 400);
+  assert.equal((await api('/api/deposit/quote', { amount: 1001, acceptedTerms: true })).status, 400);
+  assert.equal((await api('/api/deposit/quote', { amount: 1000, acceptedTerms: true })).status, 200);
+});
+const eve = Wallet.create('Eve'); eve.setMint(minfo);
+let mq;
+await t('mainnet: fresh deposit waits for confirmations', async () => {
+  mq = (await api('/api/deposit/quote', { amount: 1000, acceptedTerms: true })).j;
+  await api('/api/dev/pay', { id: mq.id, ageMs: 60000 });
+  const st = (await api(`/api/deposit/${mq.id}`)).j;
+  assert.equal(st.state, 'waiting'); assert.equal(st.seen, true); assert.equal(st.confirmMinutes, 15);
+  await api('/api/dev/pay', { id: mq.id, ageMs: 16 * 60000 });
+  assert.equal((await api(`/api/deposit/${mq.id}`)).j.state, 'paid');
+  const r = await api(`/api/deposit/${mq.id}/issue`, eve.depositRequest(1000));
+  assert.equal(eve.finishDeposit(r.j), 1000);
+});
+await t('mainnet: total cap counts open quotes', async () => {
+  for (let i = 0; i < 8; i++) assert.equal((await api('/api/deposit/quote', { amount: 1000, acceptedTerms: true })).status, 200);
+  const r = await api('/api/deposit/quote', { amount: 1000, acceptedTerms: true });
+  assert.equal(r.status, 400); assert.match(r.j.error, /full/);
+});
+await t('pause switch needs admin and blocks deposits and withdrawals', async () => {
+  assert.equal((await api('/api/admin/pause', { deposits: true })).status, 401);
+  const r = await api('/api/admin/pause', { deposits: true, withdrawals: true, reason: 'maintenance' }, ADMIN);
+  assert.equal(r.status, 200); assert.equal((await api('/api/info')).j.paused.withdrawals, true);
+  assert.equal((await api('/api/deposit/quote', { amount: 100, acceptedTerms: true })).status, 503);
+  const before = eve.balance().total;
+  const w = await api('/api/claim', eve.claimRequest({ withdraw: { amount: 500, fee: 20, to: 'u1' + 'q'.repeat(70) } }));
+  assert.equal(w.j.ok, false); assert.match(w.j.reason, /paused/);
+  eve.finishClaim(w.j); assert.equal(eve.balance().total, before);
+  await api('/api/admin/pause', { deposits: false, withdrawals: false }, ADMIN);
+  assert.equal((await api('/api/info')).j.paused.withdrawals, false);
+});
+await t('withdrawal works on mainnet when not paused', async () => {
+  const w = await api('/api/claim', eve.claimRequest({ withdraw: { amount: 500, fee: 20, to: 'u1' + 'q'.repeat(70) } }));
+  assert.ok(w.j.ok, w.j.reason); assert.ok(eve.finishClaim(w.j).ok);
+});
+await t('safety stop: chain balance below ecash pauses withdrawals', async () => {
+  const r = await api('/api/dev/drain', { zats: 1200000 });
+  assert.equal(r.j.paused.withdrawals, true); assert.match(r.j.paused.reason, /safety/);
+  const w = await api('/api/claim', eve.claimRequest({ withdraw: { amount: 100, fee: 20, to: 'u1' + 'q'.repeat(70) } }));
+  assert.equal(w.j.ok, false); eve.finishClaim(w.j);
+});
+await t('pause state survives a restart', async () => {
+  await stop(); await start({ NETWORK: 'main' }, PORT + 2, mdir);
+  assert.equal((await api('/api/info')).j.paused.withdrawals, true);
+});
+await stop();
 console.log(`\n${pass} passed`);
